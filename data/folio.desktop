@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Folio
+GenericName=Offline Knowledge Workspace
+Comment=Offline-first Notion-style Markdown pages, Kanban boards, galleries, and spreadsheets
+Exec=folio %f
+Icon=folio
+Terminal=false
+Categories=Office;Utility;Qt;KDE;
+MimeType=text/markdown;text/csv;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;
+Keywords=notes;markdown;notion;pkm;wiki;database;spreadsheet;kanban;offline;
+StartupNotify=true
+StartupWMClass=folio
+SingleMainWindow=true
