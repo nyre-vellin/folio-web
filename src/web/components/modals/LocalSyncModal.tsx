@@ -29,6 +29,7 @@ export const LocalSyncModal: React.FC<LocalSyncModalProps> = ({ open, onClose })
     localSyncSupported,
     localSyncFolderName,
     lastSyncedAt,
+    nativePlatformInfo,
     connectLocalFolder,
     syncLocalFolderNow,
     showToast,
@@ -175,24 +176,42 @@ StartupWMClass=FolioWorkspace`;
             </div>
           )}
 
-          {/* Browser IndexedDB Summary */}
+          {/* Primary Local Storage Summary */}
           <div className="rounded-lg border border-[var(--border)] bg-[var(--background)] p-3.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--foreground)]">
                 <HardDrive className="h-4 w-4 text-[var(--muted-foreground)]" />
-                <span>Browser IndexedDB Auto-Save</span>
+                <span>
+                  {nativePlatformInfo
+                    ? 'Native C++20 / Qt 6 Disk Storage'
+                    : 'Browser IndexedDB Auto-Save'}
+                </span>
               </div>
               <span className="text-[11.5px] tabular-nums text-[var(--muted-foreground)]">
                 {activePageCount} pages · {dbCount} databases
               </span>
             </div>
-            <p className="mt-1 text-xs text-[var(--muted-foreground)]">
-              Decoupled multi-store IndexedDB (
-              <code className="rounded bg-[var(--sidebar-bg)] px-1 py-0.5 font-mono text-[11px]">pages</code>,{' '}
-              <code className="rounded bg-[var(--sidebar-bg)] px-1 py-0.5 font-mono text-[11px]">databases</code>,{' '}
-              <code className="rounded bg-[var(--sidebar-bg)] px-1 py-0.5 font-mono text-[11px]">assets</code>
-              ) persists only edited records on a 300ms debounce, storing images as binary Blobs offline.
-            </p>
+            {nativePlatformInfo ? (
+              <p className="mt-1 text-xs text-[var(--muted-foreground)]">
+                Atomically saved directly to disk via Qt{' '}
+                <code className="rounded bg-[var(--sidebar-bg)] px-1 py-0.5 font-mono text-[11px]">
+                  QSaveFile
+                </code>{' '}
+                at{' '}
+                <code className="rounded bg-[var(--sidebar-bg)] px-1 py-0.5 font-mono text-[11px] break-all">
+                  {nativePlatformInfo.workspaceDir}
+                </code>
+                .
+              </p>
+            ) : (
+              <p className="mt-1 text-xs text-[var(--muted-foreground)]">
+                Decoupled multi-store IndexedDB (
+                <code className="rounded bg-[var(--sidebar-bg)] px-1 py-0.5 font-mono text-[11px]">pages</code>,{' '}
+                <code className="rounded bg-[var(--sidebar-bg)] px-1 py-0.5 font-mono text-[11px]">databases</code>,{' '}
+                <code className="rounded bg-[var(--sidebar-bg)] px-1 py-0.5 font-mono text-[11px]">assets</code>
+                ) persists only edited records on a 300ms debounce, storing images as binary Blobs offline.
+              </p>
+            )}
           </div>
 
           {/* Local Folder Sync (File System Access API) */}
@@ -291,7 +310,8 @@ StartupWMClass=FolioWorkspace`;
             </button>
           </div>
 
-          {/* Fedora KDE Plasma 6 / Wayland Standalone Launcher (.desktop) */}
+          {/* Fedora KDE Plasma 6 / Wayland Standalone Launcher (.desktop) — browser mode only */}
+          {!nativePlatformInfo && (
           <div className="rounded-lg border border-[var(--border)] bg-[var(--background)] p-3">
             <button
               type="button"
@@ -342,6 +362,7 @@ StartupWMClass=FolioWorkspace`;
               </div>
             )}
           </div>
+          )}
 
           {/* Reset Demo Workspace */}
           <div className="flex items-center justify-between border-t border-[var(--border)] pt-3">

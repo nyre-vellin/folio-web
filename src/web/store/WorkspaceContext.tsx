@@ -13,6 +13,16 @@ import type {
 import { importMarkdownToPageDraft } from '../core/markdownCodec';
 import { createSeedWorkspace } from '../core/seedWorkspace';
 import {
+  isQtDesktopEnvironment,
+  qtChooseSyncFolder,
+  qtGetPlatformInfo,
+  qtMirrorMarkdownFiles,
+  qtNotifyThemeChanged,
+  qtSubscribeSystemTheme,
+  type QtNativePlatformInfo,
+} from '../core/nativeBridge';
+import {
+  buildMarkdownMirrorMap,
   type DirectoryHandleLike,
   isLocalFolderSyncSupported,
   loadWorkspaceFromIndexedDb,
@@ -75,6 +85,7 @@ export interface WorkspaceContextValue {
   localSyncSupported: boolean;
   localSyncFolderName: string | null;
   lastSyncedAt: number | null;
+  nativePlatformInfo: QtNativePlatformInfo | null;
   connectLocalFolder: () => Promise<void>;
   syncLocalFolderNow: () => Promise<void>;
   toastMessage: string | null;
@@ -97,8 +108,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [localSyncFolderName, setLocalSyncFolderName] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [nativePlatformInfo, setNativePlatformInfo] = useState<QtNativePlatformInfo | null>(null);
 
   const dirHandleRef = useRef<DirectoryHandleLike | null>(null);
+  const nativeSyncPathRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const latestWorkspaceRef = useRef<WorkspaceData>(workspace);
@@ -239,6 +252,34 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   }, [flushIncrementalPersistence]);
 
+  // Query Qt 6 C++ native platform info & subscribe to KDE Breeze system theme changes
+  useEffect(() => {
+    if (!isQtDesktopEnvironment()) return;
+    let active = true;
+    let unsub: (() => void) | null = null;
+
+    void qtGetPlatformInfo().then((info) => {
+      if (!active || !info) return;
+      setNativePlatformInfo(info);
+      if (info.syncFolder) {
+        nativeSyncPathRef.current = info.syncFolder;
+        const parts = info.syncFolder.split('/').filter(Boolean);
+        setLocalSyncFolderName(parts[parts.length - 1] || info.syncFolder);
+      }
+    });
+
+    void qtSubscribeSystemTheme((isDark) => {
+      if (active) setSystemDark(isDark);
+    }).then((fn) => {
+      unsub = fn;
+    });
+
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, []);
+
   // Sync system dark-mode media query (Breeze Light/Dark on KDE Plasma)
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -262,6 +303,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (themeMeta) {
       themeMeta.content = resolvedDark ? '#191919' : '#FFFFFF';
     }
+    void qtNotifyThemeChanged(resolvedDark);
   }, [resolvedDark]);
 
   // Update browser tab title dynamically
@@ -1055,6 +1097,26 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [showToast]);
 
   const connectLocalFolder = useCallback(async () => {
+    if (isQtDesktopEnvironment()) {
+      const folderPath = await qtChooseSyncFolder();
+      if (!folderPath) return;
+      nativeSyncPathRef.current = folderPath;
+      const folderLabel = folderPath.split('/').filter(Boolean).pop() || folderPath;
+      setLocalSyncFolderName(folderLabel);
+      const filesMap = buildMarkdownMirrorMap(latestWorkspaceRef.current);
+      const ok = await qtMirrorMarkdownFiles(
+        folderPath,
+        filesMap,
+        JSON.stringify(latestWorkspaceRef.current, null, 2)
+      );
+      if (!ok) {
+        throw new Error('Failed to write Markdown files to the selected local folder.');
+      }
+      setLastSyncedAt(Date.now());
+      showToast(`Mirrored ${Object.keys(filesMap).length} pages to "${folderLabel}"`);
+      return;
+    }
+
     const handle = await pickLocalSyncDirectory();
     dirHandleRef.current = handle;
     setLocalSyncFolderName(handle.name);
@@ -1064,6 +1126,27 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [showToast]);
 
   const syncLocalFolderNow = useCallback(async () => {
+    if (isQtDesktopEnvironment()) {
+      if (!nativeSyncPathRef.current) {
+        await connectLocalFolder();
+        return;
+      }
+      const folderPath = nativeSyncPathRef.current;
+      const folderLabel = folderPath.split('/').filter(Boolean).pop() || folderPath;
+      const filesMap = buildMarkdownMirrorMap(latestWorkspaceRef.current);
+      const ok = await qtMirrorMarkdownFiles(
+        folderPath,
+        filesMap,
+        JSON.stringify(latestWorkspaceRef.current, null, 2)
+      );
+      if (!ok) {
+        throw new Error('Failed to write Markdown files to the selected local folder.');
+      }
+      setLastSyncedAt(Date.now());
+      showToast(`Mirrored ${Object.keys(filesMap).length} pages to "${folderLabel}"`);
+      return;
+    }
+
     if (!dirHandleRef.current) {
       await connectLocalFolder();
       return;
@@ -1115,6 +1198,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       localSyncSupported: isLocalFolderSyncSupported(),
       localSyncFolderName,
       lastSyncedAt,
+      nativePlatformInfo,
       connectLocalFolder,
       syncLocalFolderNow,
       toastMessage,
@@ -1156,6 +1240,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       resetDemoWorkspace,
       localSyncFolderName,
       lastSyncedAt,
+      nativePlatformInfo,
       connectLocalFolder,
       syncLocalFolderNow,
       toastMessage,

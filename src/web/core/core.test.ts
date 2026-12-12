@@ -14,6 +14,8 @@ import {
   importMarkdownToPageDraft,
 } from './markdownCodec';
 import { createSeedWorkspace } from './seedWorkspace';
+import { parsePlatformInfoJson } from './nativeBridge';
+import { buildMarkdownMirrorMap } from './storage';
 import {
   buildSidebarTree,
   collectDescendantIds,
@@ -151,4 +153,29 @@ test('sidebar reparentOrReorderPage handles reordering, nesting, and cycle prote
   assert.equal(cycleAttempt['page-engineering'].parentId, null);
   assert.equal(cycleAttempt['page-storage-arch'].parentId, 'page-engineering');
 });
+
+test('Qt 6 native bridge platform info parsing and Markdown mirror map generation', () => {
+  const valid = parsePlatformInfoJson(
+    JSON.stringify({
+      runtime: 'qt6-webengine',
+      appVersion: '1.0.0',
+      os: 'Fedora Linux 42 (KDE Plasma)',
+      desktop: 'KDE',
+      workspaceDir: '/home/user/.local/share/FolioPKM/Folio/workspace',
+      syncFolder: '/home/user/Documents/Folio',
+    })
+  );
+  assert.ok(valid);
+  assert.equal(valid.runtime, 'qt6-webengine');
+  assert.equal(valid.workspaceDir, '/home/user/.local/share/FolioPKM/Folio/workspace');
+
+  assert.equal(parsePlatformInfoJson('not-json'), null);
+  assert.equal(parsePlatformInfoJson('{"runtime":"browser"}'), null);
+
+  const ws = createSeedWorkspace();
+  const filesMap = buildMarkdownMirrorMap(ws);
+  assert.ok('Welcome to Folio.md' in filesMap);
+  assert.ok(filesMap['Welcome to Folio.md'].includes('title: Welcome to Folio'));
+});
+
 

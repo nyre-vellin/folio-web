@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
 import { MonitorDown, Share, X } from 'lucide-react';
+import { isQtDesktopEnvironment } from '../../core/nativeBridge';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
 
 export const PWAInstallButton: React.FC = () => {
   const { isInstallable, isInstalled, isIos, promptInstall } = usePWAInstall();
   const [showIosTip, setShowIosTip] = useState(false);
 
-  if (isInstalled || (!isInstallable && !isIos)) return null;
+  if (isQtDesktopEnvironment() || isInstalled || (!isInstallable && !isIos)) return null;
 
   const handleClick = async () => {
     if (isInstallable) {

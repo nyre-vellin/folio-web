@@ -1,5 +1,13 @@
 import type { DatabaseSchema, PageRecord, ThemeMode, WorkspaceData } from '../types';
 import { exportPageToMarkdown } from './markdownCodec';
+import {
+  isQtDesktopEnvironment,
+  qtExportTextFile,
+  qtLoadAssetDataUrl,
+  qtLoadWorkspaceJson,
+  qtSaveAssetBlob,
+  qtSaveWorkspaceJson,
+} from './nativeBridge';
 
 const DB_NAME = 'folio_offline_notion_db';
 const DB_VERSION = 2;
@@ -73,6 +81,21 @@ function txComplete(tx: IDBTransaction): Promise<void> {
 }
 
 export async function loadWorkspaceFromIndexedDb(): Promise<WorkspaceData | null> {
+  // 0. Native C++20 / Qt 6 desktop disk storage (~/.local/share/FolioPKM/Folio/workspace/workspace.json)
+  if (isQtDesktopEnvironment()) {
+    try {
+      const diskJson = await qtLoadWorkspaceJson();
+      if (diskJson) {
+        const parsed = JSON.parse(diskJson) as WorkspaceData;
+        if (parsed && parsed.pages && parsed.databases) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Fall through to IndexedDB backup
+    }
+  }
+
   try {
     const db = await openIndexedDb();
 
@@ -136,6 +159,9 @@ export async function loadWorkspaceFromIndexedDb(): Promise<WorkspaceData | null
  * Full replace write (used on seed init, JSON backup import, or workspace reset).
  */
 export async function saveWorkspaceToIndexedDb(workspace: WorkspaceData): Promise<void> {
+  if (isQtDesktopEnvironment()) {
+    void qtSaveWorkspaceJson(JSON.stringify(workspace));
+  }
   try {
     const db = await openIndexedDb();
     const tx = db.transaction([PAGES_STORE, DATABASES_STORE, META_STORE], 'readwrite');
@@ -180,6 +206,9 @@ export async function saveWorkspaceDeltaToIndexedDb(
   delta: DirtyWorkspaceDelta,
   fullFallback?: WorkspaceData
 ): Promise<void> {
+  if (isQtDesktopEnvironment() && fullFallback) {
+    void qtSaveWorkspaceJson(JSON.stringify(fullFallback));
+  }
   try {
     const db = await openIndexedDb();
     const tx = db.transaction([PAGES_STORE, DATABASES_STORE, META_STORE], 'readwrite');
@@ -220,6 +249,20 @@ export async function saveWorkspaceDeltaToIndexedDb(
  */
 export async function saveAssetBlob(blob: Blob): Promise<string> {
   const assetId = `asset-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+  if (isQtDesktopEnvironment()) {
+    try {
+      const nativeUri = await qtSaveAssetBlob(assetId, blob);
+      if (nativeUri) {
+        const objectUrl = URL.createObjectURL(blob);
+        objectUrlCache.set(assetId, objectUrl);
+        return nativeUri;
+      }
+    } catch {
+      // Fall through to IndexedDB
+    }
+  }
+
   try {
     const db = await openIndexedDb();
     const tx = db.transaction(ASSETS_STORE, 'readwrite');
@@ -245,6 +288,18 @@ export async function resolveAssetUrl(src: string): Promise<string> {
   const assetId = src.slice(FOLIO_ASSET_PREFIX.length);
   const cached = objectUrlCache.get(assetId);
   if (cached) return cached;
+
+  if (isQtDesktopEnvironment()) {
+    try {
+      const dataUrl = await qtLoadAssetDataUrl(assetId);
+      if (dataUrl) {
+        objectUrlCache.set(assetId, dataUrl);
+        return dataUrl;
+      }
+    } catch {
+      // Fall through to IndexedDB
+    }
+  }
 
   try {
     const db = await openIndexedDb();
@@ -273,6 +328,9 @@ export interface DirectoryHandleLike {
 }
 
 export function isLocalFolderSyncSupported(): boolean {
+  if (isQtDesktopEnvironment()) {
+    return true;
+  }
   if (typeof window === 'undefined' || !('showDirectoryPicker' in window)) {
     return false;
   }
@@ -310,17 +368,9 @@ export async function pickLocalSyncDirectory(): Promise<DirectoryHandleLike> {
   }
 }
 
-export async function syncWorkspaceToDirectory(
-  dirHandle: DirectoryHandleLike,
-  workspace: WorkspaceData
-): Promise<{ pagesWritten: number }> {
-  const manifestHandle = await dirHandle.getFileHandle('.folio-workspace.json', { create: true });
-  const manifestWritable = await manifestHandle.createWritable();
-  await manifestWritable.write(JSON.stringify(workspace, null, 2));
-  await manifestWritable.close();
-
+export function buildMarkdownMirrorMap(workspace: WorkspaceData): Record<string, string> {
   const usedNames = new Set<string>();
-  let pagesWritten = 0;
+  const filesMap: Record<string, string> = {};
 
   for (const page of Object.values(workspace.pages)) {
     if (page.trashedAt !== null) continue;
@@ -332,10 +382,28 @@ export async function syncWorkspaceToDirectory(
       suffix++;
     }
     usedNames.add(fileName.toLowerCase());
+    filesMap[fileName] = exportPageToMarkdown(page);
+  }
 
+  return filesMap;
+}
+
+export async function syncWorkspaceToDirectory(
+  dirHandle: DirectoryHandleLike,
+  workspace: WorkspaceData
+): Promise<{ pagesWritten: number }> {
+  const manifestHandle = await dirHandle.getFileHandle('.folio-workspace.json', { create: true });
+  const manifestWritable = await manifestHandle.createWritable();
+  await manifestWritable.write(JSON.stringify(workspace, null, 2));
+  await manifestWritable.close();
+
+  const filesMap = buildMarkdownMirrorMap(workspace);
+  let pagesWritten = 0;
+
+  for (const [fileName, markdown] of Object.entries(filesMap)) {
     const fh = await dirHandle.getFileHandle(fileName, { create: true });
     const writable = await fh.createWritable();
-    await writable.write(exportPageToMarkdown(page));
+    await writable.write(markdown);
     await writable.close();
     pagesWritten++;
   }
@@ -344,6 +412,16 @@ export async function syncWorkspaceToDirectory(
 }
 
 export function triggerFileDownload(filename: string, content: string, mimeType: string): void {
+  if (isQtDesktopEnvironment()) {
+    const filter = filename.endsWith('.json')
+      ? 'JSON Files (*.json);;All Files (*)'
+      : filename.endsWith('.md')
+      ? 'Markdown Files (*.md);;All Files (*)'
+      : 'All Files (*)';
+    void qtExportTextFile(filename, content, filter);
+    return;
+  }
+
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
