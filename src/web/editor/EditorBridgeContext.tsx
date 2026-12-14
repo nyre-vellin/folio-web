@@ -1,4 +1,4 @@
-import React, { createContext, useContext } from 'react';
+import React, { createContext, useContext, useMemo } from 'react';
 
 export interface EditorBridgeContextValue {
   renderInlineDatabase: (databaseId: string) => React.ReactNode;
@@ -11,11 +11,14 @@ const EditorBridgeContext = createContext<EditorBridgeContextValue>({
 export const EditorBridgeProvider: React.FC<{
   renderInlineDatabase: (databaseId: string) => React.ReactNode;
   children: React.ReactNode;
-}> = ({ renderInlineDatabase, children }) => (
-  <EditorBridgeContext.Provider value={{ renderInlineDatabase }}>
-    {children}
-  </EditorBridgeContext.Provider>
-);
+}> = ({ renderInlineDatabase, children }) => {
+  const value = useMemo(() => ({ renderInlineDatabase }), [renderInlineDatabase]);
+  return (
+    <EditorBridgeContext.Provider value={value}>
+      {children}
+    </EditorBridgeContext.Provider>
+  );
+};
 
 export function useEditorBridge(): EditorBridgeContextValue {
   return useContext(EditorBridgeContext);

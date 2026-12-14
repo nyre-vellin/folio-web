@@ -15,9 +15,11 @@ function detectStandalone(): boolean {
 function detectIosSafari(): boolean {
   if (typeof window === 'undefined') return false;
   const ua = window.navigator.userAgent;
-  const isIos = /iphone|ipad|ipod/i.test(ua);
-  const isSafari = /safari/i.test(ua) && !/crios|fxios|edgios/i.test(ua);
-  return isIos && isSafari;
+  const isIosDevice =
+    /iphone|ipad|ipod/i.test(ua) ||
+    (/macintosh/i.test(ua) && (window.navigator.maxTouchPoints ?? 0) > 1);
+  const isSafari = /safari/i.test(ua) && !/crios|fxios|edgios|chrome|android/i.test(ua);
+  return isIosDevice && isSafari;
 }
 
 export function usePWAInstall() {

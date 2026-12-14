@@ -2,10 +2,39 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CornerDownLeft, FilePlus2, Search, Table2, X } from 'lucide-react';
 import { searchWorkspace } from '../../core/workspaceGraph';
 import { useWorkspace } from '../../store/WorkspaceContext';
+import { PageIcon } from '../common/EmojiPicker';
+import { ModalDialog } from '../common/ModalDialog';
 
 interface QuickSwitcherModalProps {
   open: boolean;
   onClose: () => void;
+}
+
+function HighlightMatch({ text, query }: { text: string; query: string }) {
+  const tokens = query
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (tokens.length === 0) return <>{text}</>;
+  const re = new RegExp(`(${tokens.join('|')})`, 'gi');
+  const parts = text.split(re);
+  return (
+    <>
+      {parts.map((part, idx) =>
+        idx % 2 === 1 ? (
+          <mark
+            key={idx}
+            className="rounded bg-[#FDECC8] px-0.5 text-inherit dark:bg-[#564328]"
+          >
+            {part}
+          </mark>
+        ) : (
+          <React.Fragment key={idx}>{part}</React.Fragment>
+        )
+      )}
+    </>
+  );
 }
 
 export const QuickSwitcherModal: React.FC<QuickSwitcherModalProps> = ({ open, onClose }) => {
@@ -13,6 +42,7 @@ export const QuickSwitcherModal: React.FC<QuickSwitcherModalProps> = ({ open, on
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const activeOptionRef = useRef<HTMLButtonElement | null>(null);
 
   const hits = useMemo(() => searchWorkspace(workspace.pages, query), [workspace.pages, query]);
 
@@ -20,6 +50,10 @@ export const QuickSwitcherModal: React.FC<QuickSwitcherModalProps> = ({ open, on
   const showCreateRow =
     trimmed.length > 0 && !hits.some((h) => h.title.toLowerCase() === trimmed.toLowerCase());
   const totalCount = hits.length + (showCreateRow ? 1 : 0);
+
+  useEffect(() => {
+    activeOptionRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIdx]);
 
   useEffect(() => {
     if (open) {
@@ -48,22 +82,20 @@ export const QuickSwitcherModal: React.FC<QuickSwitcherModalProps> = ({ open, on
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/35 px-4 pt-[12vh] dark:bg-black/60"
-      onClick={onClose}
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      ariaLabel="Quick switcher search"
+      alignTop
+      className="w-full max-w-[600px] overflow-hidden rounded-xl bg-[var(--popover-bg)] notion-popover"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Quick switcher search"
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[600px] overflow-hidden rounded-xl bg-[var(--popover-bg)] notion-popover"
-      >
+      <div>
         {/* Search Header */}
         <div className="flex items-center gap-2.5 border-b border-[var(--border)] px-4 py-3">
           <Search className="h-4 w-4 shrink-0 text-[var(--muted-foreground)]" />
           <input
             ref={inputRef}
+            autoFocus
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -78,6 +110,7 @@ export const QuickSwitcherModal: React.FC<QuickSwitcherModalProps> = ({ open, on
                 e.preventDefault();
                 setSelectedIdx((i) => (totalCount > 0 ? (i - 1 + totalCount) % totalCount : 0));
               } else if (e.key === 'Enter') {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 e.preventDefault();
                 if (totalCount > 0) activateIndex(selectedIdx);
               }
@@ -108,6 +141,7 @@ export const QuickSwitcherModal: React.FC<QuickSwitcherModalProps> = ({ open, on
             return (
               <button
                 key={hit.pageId}
+                ref={active ? activeOptionRef : undefined}
                 type="button"
                 onMouseEnter={() => setSelectedIdx(idx)}
                 onClick={() => activateIndex(idx)}
@@ -117,12 +151,12 @@ export const QuickSwitcherModal: React.FC<QuickSwitcherModalProps> = ({ open, on
               >
                 <div className="flex min-w-0 items-start gap-2.5">
                   <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center text-base leading-none">
-                    {hit.icon}
+                    <PageIcon icon={hit.icon} kind={hit.kind} className="h-4 w-4 text-base" />
                   </span>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-[13.5px] font-medium text-[var(--foreground)]">
-                        {hit.title}
+                        <HighlightMatch text={hit.title} query={trimmed} />
                       </span>
                       {hit.kind === 'database' && (
                         <span className="inline-flex items-center gap-0.5 rounded bg-[var(--background)] px-1.5 py-0.5 text-[10px] text-[var(--muted-foreground)] border border-[var(--border)]">
@@ -138,7 +172,7 @@ export const QuickSwitcherModal: React.FC<QuickSwitcherModalProps> = ({ open, on
                     )}
                     {trimmed && hit.snippet && (
                       <div className="mt-0.5 truncate text-[12px] text-[var(--muted-foreground)]/85">
-                        {hit.snippet}
+                        <HighlightMatch text={hit.snippet} query={trimmed} />
                       </div>
                     )}
                   </div>
@@ -184,6 +218,6 @@ export const QuickSwitcherModal: React.FC<QuickSwitcherModalProps> = ({ open, on
           <span>Offline Local Index</span>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 };

@@ -5,17 +5,27 @@ import {
   applyFilters,
   applySorts,
   computeColumnAggregation,
+  exportDatabaseRowsToCsv,
+  formatPropertyValue,
+  getAllowedOperatorsForType,
+  getRowCellValue,
   groupRowsByColumn,
+  parseCsvText,
 } from './databaseEngine';
 import {
   countWordsInDoc,
   exportPageToMarkdown,
+  extractPlainTextFromDoc,
   extractWikilinkTargets,
   importMarkdownToPageDraft,
 } from './markdownCodec';
 import { createSeedWorkspace } from './seedWorkspace';
 import { parsePlatformInfoJson } from './nativeBridge';
-import { buildMarkdownMirrorMap } from './storage';
+import {
+  buildMarkdownMirrorMap,
+  collectReferencedAssetIds,
+  parseWorkspaceBackupImport,
+} from './storage';
 import {
   buildSidebarTree,
   collectDescendantIds,
@@ -177,5 +187,400 @@ test('Qt 6 native bridge platform info parsing and Markdown mirror map generatio
   assert.ok('Welcome to Folio.md' in filesMap);
   assert.ok(filesMap['Welcome to Folio.md'].includes('title: Welcome to Folio'));
 });
+
+test('inline plain text extraction avoids splitting formatted words and codec imports ordered lists, toggles, and safe links', () => {
+  const splitDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: 'Pri', marks: [{ type: 'bold' }] },
+          { type: 'text', text: 'vate workspace' },
+        ],
+      },
+    ],
+  };
+  assert.equal(extractPlainTextFromDoc(splitDoc), 'Private workspace');
+  assert.equal(countWordsInDoc(splitDoc), 2);
+
+  const md = [
+    '# Checklist',
+    '',
+    '1. First step with [Docs](https://example.com) and [Bad](javascript:alert(1))',
+    '2. Second ==highlighted== ~~old~~ <u>under</u>',
+    '',
+    '<details>',
+    '<summary>Deep Dive</summary>',
+    '',
+    'Inside toggle',
+    '',
+    '</details>',
+    '',
+    '> 💡 Important tip',
+  ].join('\n');
+
+  const imported = importMarkdownToPageDraft(md, 'Checklist');
+  const blocks = imported.content.content ?? [];
+  assert.equal(blocks[0]?.type, 'heading');
+  assert.equal(blocks[1]?.type, 'orderedList');
+  assert.equal(blocks[2]?.type, 'toggle');
+  assert.equal(blocks[2]?.attrs?.summary, 'Deep Dive');
+  assert.equal(blocks[3]?.type, 'callout');
+  assert.equal(blocks[3]?.attrs?.icon, '💡');
+
+  const firstLiJson = JSON.stringify(blocks[1]);
+  assert.ok(firstLiJson.includes('https://example.com'));
+  assert.ok(!firstLiJson.includes('javascript:alert'));
+});
+
+test('database date filters, notContains, formatters, and multi-token workspace search', () => {
+  const ws = createSeedWorkspace();
+  const db = ws.databases['db-product-roadmap'];
+  const rows = db.rowIds.map((id) => ws.pages[id]);
+
+  const afterDec15 = applyFilters(rows, db.columns, [
+    { id: 'fd', columnId: 'due', operator: 'gt', value: '2026-12-15' },
+  ]);
+  assert.ok(afterDec15.length > 0);
+  assert.ok(afterDec15.every((r) => String(r.dbValues.due) > '2026-12-15'));
+
+  const notRoadmap = applyFilters(rows, db.columns, [
+    { id: 'fnc', columnId: 'status', operator: 'notContains', value: 'Done' },
+  ]);
+  assert.ok(notRoadmap.every((r) => r.dbValues.status !== 'Done'));
+
+  const originalOrder = rows.map((r) => r.id);
+  const sorted = applySorts(rows, db.columns, [{ id: 's1', columnId: 'points', direction: 'desc' }]);
+  assert.deepEqual(
+    rows.map((r) => r.id),
+    originalOrder,
+    'applySorts does not mutate input array'
+  );
+  assert.notEqual(sorted[0].id, originalOrder[0]);
+
+  assert.equal(
+    formatPropertyValue(42.5, { id: 'p', name: 'Cost', type: 'number', format: 'currency' }),
+    '$42.5'
+  );
+  assert.equal(
+    formatPropertyValue(75, { id: 'p', name: 'Pct', type: 'number', format: 'percent' }),
+    '75%'
+  );
+
+  // Multi-token search across title and body
+  const multiHits = searchWorkspace(ws.pages, 'Engineering IndexedDB');
+  assert.ok(multiHits.some((h) => h.pageId === 'page-storage-arch' || h.pageId === 'page-engineering'));
+});
+
+test('backup validation rejects malformed payloads and collects referenced folio-asset IDs', () => {
+  assert.throws(() => parseWorkspaceBackupImport('{"pages":[],"databases":{}}'));
+  assert.throws(() => parseWorkspaceBackupImport('{"pages":{"bad":{}},"databases":{}}'));
+
+  const ws = createSeedWorkspace();
+  ws.pages['page-welcome'].cover = {
+    type: 'image',
+    value: 'folio-asset://asset-cover-1',
+    positionY: 50,
+  };
+  ws.pages['page-welcome'].content.content?.push({
+    type: 'image',
+    attrs: { src: 'folio-asset://asset-img-2', alt: 'Diagram' },
+  });
+
+  const referenced = collectReferencedAssetIds(ws);
+  assert.deepEqual([...referenced].sort(), ['asset-cover-1', 'asset-img-2']);
+
+  const parsed = parseWorkspaceBackupImport(
+    JSON.stringify({
+      ...ws,
+      assets: {
+        'asset-cover-1': { mimeType: 'image/png', dataUrl: 'data:image/png;base64,AA==' },
+      },
+    })
+  );
+  assert.equal(parsed.workspace.pages['page-welcome'].title, 'Welcome to Folio');
+  assert.ok(parsed.assets?.['asset-cover-1']);
+});
+
+test('markdown codec & assets support simpleTable, bookmark, tableOfContents, and custom page icon assets', () => {
+  const md = [
+    '| Feature | Status |',
+    '| --- | --- |',
+    '| Calendar view | Ready |',
+    '| List view | Ready |',
+    '',
+    '[Bookmark: Folio Spec](https://example.com/spec)',
+    '',
+    '[TOC]',
+  ].join('\n');
+
+  const draft = importMarkdownToPageDraft(md, 'Parity Spec');
+  const plain = extractPlainTextFromDoc(draft.content);
+  assert.ok(plain.includes('Calendar view'));
+  assert.ok(plain.includes('Folio Spec'));
+  assert.ok(countWordsInDoc(draft.content) >= 5);
+
+  const ws = createSeedWorkspace();
+  ws.pages['page-welcome'].content = draft.content;
+  ws.pages['page-welcome'].icon = 'folio-asset://asset-icon-9';
+
+  const exported = exportPageToMarkdown(ws.pages['page-welcome']);
+  assert.ok(exported.includes('| Feature | Status |'));
+  assert.ok(exported.includes('| Calendar view | Ready |'));
+  assert.ok(exported.includes('https://example.com/spec'));
+
+  const referenced = collectReferencedAssetIds(ws);
+  assert.ok(referenced.has('asset-icon-9'));
+});
+
+test('database engine supports computed timestamps, numeric is/isNot filters, hideEmptyGroups, and CSV round-trip', () => {
+  const ws = createSeedWorkspace();
+  const dbId = Object.keys(ws.databases)[0];
+  const db = ws.databases[dbId];
+  const activeRows = db.rowIds.map((id) => ws.pages[id]).filter(Boolean);
+  assert.ok(activeRows.length >= 2);
+
+  const createdCol = { id: 'col-created', name: 'Created', type: 'createdTime' as const };
+  const valCreated = getRowCellValue(activeRows[0], createdCol);
+  assert.equal(valCreated, activeRows[0].createdAt);
+  assert.ok(formatPropertyValue(valCreated, createdCol).length > 0);
+
+  assert.deepEqual(getAllowedOperatorsForType('checkbox'), ['isChecked', 'isUnchecked']);
+  assert.ok(getAllowedOperatorsForType('number').includes('gt'));
+
+  const numCol = { id: 'col-points', name: 'Points', type: 'number' as const };
+  const r0 = { ...activeRows[0], dbValues: { ...activeRows[0].dbValues, 'col-points': 10 } };
+  const r1 = { ...activeRows[1], dbValues: { ...activeRows[1].dbValues, 'col-points': 20 } };
+  const exactTen = applyFilters([r0, r1], [numCol], [
+    { id: 'f1', columnId: 'col-points', operator: 'is', value: '10.0' },
+  ]);
+  assert.equal(exactTen.length, 1);
+  assert.equal(exactTen[0].id, r0.id);
+
+  const statusCol = db.columns.find((c) => c.type === 'status' || c.type === 'select');
+  if (statusCol) {
+    const onlyFirst = activeRows.slice(0, 1);
+    const hidden = groupRowsByColumn(onlyFirst, statusCol, { hideEmptyGroups: true });
+    assert.ok(hidden.every((g) => g.rows.length > 0));
+  }
+
+  const csv = exportDatabaseRowsToCsv(db, activeRows);
+  const parsed = parseCsvText(csv);
+  assert.equal(parsed.length, activeRows.length + 1);
+  assert.equal(parsed[0][0], db.columns[0].name);
+
+  // Quotes, commas, and newlines inside CSV cells round-trip cleanly
+  const tricky = parseCsvText('Name,Notes\r\n"Alpha, Inc.","Line 1\nLine ""2"""\r\n');
+  assert.deepEqual(tricky, [
+    ['Name', 'Notes'],
+    ['Alpha, Inc.', 'Line 1\nLine "2"'],
+  ]);
+});
+
+test('markdown codec round-trips columns, nested lists, colored callouts, multi-paragraph quotes, escaped table pipes, and YAML attrs', () => {
+  const ws = createSeedWorkspace();
+  const base = ws.pages['page-welcome'];
+  const complexPage = {
+    ...base,
+    title: 'Spec: "Alpha" & #1',
+    icon: '🧪',
+    favorite: true,
+    locked: true,
+    fontStyle: 'serif' as const,
+    smallText: true,
+    fullWidth: true,
+    cover: { type: 'gradient' as const, value: 'linear-gradient(120deg, #111 0%, #333 100%)', positionY: 35 },
+    content: {
+      type: 'doc',
+      content: [
+        {
+          type: 'columnList',
+          attrs: { widths: [60, 40] },
+          content: [
+            {
+              type: 'column',
+              content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Left col' }] }],
+            },
+            {
+              type: 'column',
+              content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Right col' }] }],
+            },
+          ],
+        },
+        {
+          type: 'bulletList',
+          content: [
+            {
+              type: 'listItem',
+              content: [
+                { type: 'paragraph', content: [{ type: 'text', text: 'Parent item' }] },
+                {
+                  type: 'bulletList',
+                  content: [
+                    {
+                      type: 'listItem',
+                      content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Nested child' }] }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          type: 'callout',
+          attrs: { icon: '🧪', color: 'blue' },
+          content: [
+            { type: 'paragraph', content: [{ type: 'text', text: 'Callout line 1' }] },
+            { type: 'paragraph', content: [{ type: 'text', text: 'Callout line 2' }] },
+          ],
+        },
+        {
+          type: 'blockquote',
+          content: [
+            { type: 'paragraph', content: [{ type: 'text', text: 'Quote para 1' }] },
+            { type: 'paragraph', content: [{ type: 'text', text: 'Quote para 2' }] },
+          ],
+        },
+        {
+          type: 'toggle',
+          attrs: { summary: '', open: false },
+          content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Hidden details' }] }],
+        },
+        {
+          type: 'simpleTable',
+          attrs: {
+            hasHeader: false,
+            rows: [
+              ['Col A | 1', 'Col B'],
+              ['x', 'y'],
+            ],
+          },
+        },
+        {
+          type: 'image',
+          attrs: { src: 'folio-asset://asset-img-1', alt: 'Diagram', width: 75, caption: 'Arch caption' },
+        },
+        {
+          type: 'bookmark',
+          attrs: { url: 'https://folio.local/docs', title: 'Folio Docs', description: 'Local docs' },
+        },
+        { type: 'tableOfContents' },
+      ],
+    },
+  };
+
+  const md = exportPageToMarkdown(complexPage);
+  const reimported = importMarkdownToPageDraft(md, 'Fallback');
+
+  assert.equal(reimported.title, 'Spec: "Alpha" & #1');
+  assert.equal(reimported.fontStyle, 'serif');
+  assert.equal(reimported.smallText, true);
+  assert.equal(reimported.fullWidth, true);
+  assert.equal(reimported.cover?.type, 'gradient');
+
+  const nodes = reimported.content.content ?? [];
+  const colList = nodes.find((n) => n.type === 'columnList');
+  assert.ok(colList);
+  assert.deepEqual(colList?.attrs?.widths, [60, 40]);
+  assert.equal(colList?.content?.length, 2);
+
+  const bList = nodes.find((n) => n.type === 'bulletList');
+  const firstLi = bList?.content?.[0];
+  assert.ok(firstLi?.content?.some((c) => c.type === 'bulletList'));
+
+  const callout = nodes.find((n) => n.type === 'callout');
+  assert.equal(callout?.attrs?.color, 'blue');
+  assert.equal(callout?.attrs?.icon, '🧪');
+  assert.equal(callout?.content?.length, 2);
+
+  const quote = nodes.find((n) => n.type === 'blockquote');
+  assert.equal(quote?.content?.length, 2);
+
+  const toggle = nodes.find((n) => n.type === 'toggle');
+  assert.equal(toggle?.attrs?.summary, '');
+
+  const tbl = nodes.find((n) => n.type === 'simpleTable');
+  assert.equal(tbl?.attrs?.hasHeader, false);
+  assert.deepEqual((tbl?.attrs?.rows as string[][])[0], ['Col A | 1', 'Col B']);
+
+  const img = nodes.find((n) => n.type === 'image');
+  assert.equal(img?.attrs?.width, 75);
+  assert.equal(img?.attrs?.caption, 'Arch caption');
+
+  const bm = nodes.find((n) => n.type === 'bookmark');
+  assert.equal(bm?.attrs?.description, 'Local docs');
+  assert.ok(nodes.some((n) => n.type === 'tableOfContents'));
+});
+
+test('workspace search ignores internal _linkedDatabaseId and backup import sanitizes unsafe cover and links', () => {
+  const ws = createSeedWorkspace();
+  const dbPage = Object.values(ws.pages).find((p) => typeof p.dbValues._linkedDatabaseId === 'string');
+  assert.ok(dbPage);
+  const internalId = String(dbPage!.dbValues._linkedDatabaseId);
+  const hitsInternal = searchWorkspace(ws.pages, internalId);
+  assert.ok(!hitsInternal.some((h) => h.pageId === dbPage!.id && !h.title.toLowerCase().includes(internalId.toLowerCase())));
+
+  const unsafeBackup = parseWorkspaceBackupImport(
+    JSON.stringify({
+      version: 1,
+      workspaceName: 'Test',
+      activePageId: 'p1',
+      themeMode: 'auto',
+      databases: {},
+      pages: {
+        p1: {
+          id: 'p1',
+          parentId: null,
+          databaseId: null,
+          kind: 'page',
+          title: 'Safe Page',
+          icon: 'javascript:alert(1)',
+          cover: { type: 'image', value: 'url(https://evil.test/x)' },
+          favorite: false,
+          locked: false,
+          fontStyle: 'default',
+          smallText: false,
+          fullWidth: false,
+          pageProperties: [],
+          dbValues: {},
+          content: {
+            type: 'doc',
+            content: [
+              {
+                type: 'paragraph',
+                content: [
+                  {
+                    type: 'text',
+                    text: 'Click',
+                    marks: [{ type: 'link', attrs: { href: 'javascript:alert(1)' } }],
+                  },
+                ],
+              },
+              {
+                type: 'image',
+                attrs: { src: '//evil.example/tracker.png', alt: 'bad' },
+              },
+            ],
+          },
+          trashedAt: null,
+          createdAt: 1,
+          updatedAt: 1,
+          order: 0,
+        },
+      },
+    })
+  );
+
+  const sanitized = unsafeBackup.workspace.pages.p1;
+  assert.equal(sanitized.cover, null);
+  assert.equal(sanitized.icon, '');
+  const linkMarks = sanitized.content.content?.[0]?.content?.[0]?.marks ?? [];
+  assert.equal(linkMarks.length, 0);
+  const imgSrc = sanitized.content.content?.[1]?.attrs?.src;
+  assert.equal(imgSrc, '');
+});
+
 
 

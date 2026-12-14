@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { FileText, Table2, X } from 'lucide-react';
 import { WORKSPACE_TEMPLATES } from '../../core/templates';
 import { useWorkspace } from '../../store/WorkspaceContext';
+import { ModalDialog } from '../common/ModalDialog';
 
 interface TemplatesModalProps {
   open: boolean;
@@ -19,17 +20,13 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({ open, onClose })
   );
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 dark:bg-black/60"
-      onClick={onClose}
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      ariaLabel="Templates gallery"
+      className="w-full max-w-[740px]"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Templates gallery"
-        onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[82vh] w-full max-w-[740px] flex-col overflow-hidden rounded-xl bg-[var(--popover-bg)] notion-popover"
-      >
+      <div className="flex max-h-[82vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--popover-bg)] notion-popover">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
           <div>
@@ -79,6 +76,8 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({ open, onClose })
                   <img
                     src={tpl.cover.value}
                     alt={tpl.name}
+                    loading="lazy"
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-cover"
                   />
@@ -115,7 +114,7 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({ open, onClose })
                 <button
                   type="button"
                   onClick={() => {
-                    createPage({ templateId: tpl.id });
+                    createPage({ template: tpl });
                     showToast(`Created from "${tpl.name}"`);
                     onClose();
                   }}
@@ -128,6 +127,6 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({ open, onClose })
           ))}
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 };

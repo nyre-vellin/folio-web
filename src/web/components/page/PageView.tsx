@@ -1,36 +1,157 @@
-import React, { useCallback, useMemo, useRef } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Database, FilePlus2 } from 'lucide-react';
+import type { RichDocNode } from '../../types';
+import { extractPlainTextFromDoc } from '../../core/markdownCodec';
 import { computeBacklinks } from '../../core/workspaceGraph';
 import { EditorBridgeProvider } from '../../editor/EditorBridgeContext';
-import { NotionEditor } from '../../editor/NotionEditor';
 import { useWorkspace } from '../../store/WorkspaceContext';
-import { DatabaseSurface } from '../database/DatabaseSurface';
 import { PageHeader } from './PageHeader';
 
-export const PageView: React.FC = () => {
-  const { workspace, activePage, updatePage, createPage } = useWorkspace();
+const NotionEditor = lazy(() =>
+  import('../../editor/NotionEditor').then((m) => ({ default: m.NotionEditor }))
+);
+const DatabaseSurface = lazy(() =>
+  import('../database/DatabaseSurface').then((m) => ({ default: m.DatabaseSurface }))
+);
+
+interface HeadingOutlineItem {
+  level: number;
+  text: string;
+  index: number;
+}
+
+function extractHeadingOutline(doc: RichDocNode | undefined): HeadingOutlineItem[] {
+  if (!doc) return [];
+  const items: HeadingOutlineItem[] = [];
+  const walk = (node: RichDocNode): void => {
+    if (node.type === 'heading') {
+      const level = Number(node.attrs?.level ?? 1);
+      const text = extractPlainTextFromDoc(node).trim() || 'Untitled heading';
+      items.push({ level, text, index: items.length });
+    }
+    if (node.content) {
+      for (const child of node.content) walk(child);
+    }
+  };
+  walk(doc);
+  return items;
+}
+
+const PageBodyFallback: React.FC = () => (
+  <div className="space-y-3 py-2" aria-hidden="true">
+    <div className="h-4 w-full animate-pulse rounded bg-[var(--surface-hover)]/70" />
+    <div className="h-4 w-4/5 animate-pulse rounded bg-[var(--surface-hover)]/70" />
+    <div className="h-4 w-2/3 animate-pulse rounded bg-[var(--surface-hover)]/70" />
+  </div>
+);
+
+interface PageViewProps {
+  findTrigger?: number;
+  findReplaceTrigger?: number;
+  dbSearchTrigger?: number;
+}
+
+export const PageView: React.FC<PageViewProps> = ({
+  findTrigger = 0,
+  findReplaceTrigger = 0,
+  dbSearchTrigger = 0,
+}) => {
+  const { workspace, workspaceResetEpoch, isHydrating, activePage, updatePage, createPage } =
+    useWorkspace();
+  const mainRef = useRef<HTMLElement | null>(null);
   const editorContainerRef = useRef<HTMLDivElement | null>(null);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [activeHeadingIdx, setActiveHeadingIdx] = useState(0);
+  const [focusRequest, setFocusRequest] = useState<{ nonce: number; pos: 'start' | 'end' }>({
+    nonce: 0,
+    pos: 'end',
+  });
 
   const backlinks = useMemo(
     () => (activePage ? computeBacklinks(workspace.pages, activePage.id) : []),
     [workspace.pages, activePage]
   );
 
-  const focusEditor = useCallback(() => {
-    const editable = editorContainerRef.current?.querySelector<HTMLElement>('.ProseMirror');
-    editable?.focus();
+  const headings = useMemo(
+    () => (activePage?.kind === 'page' ? extractHeadingOutline(activePage.content) : []),
+    [activePage?.kind, activePage?.content]
+  );
+
+  useEffect(() => {
+    const main = mainRef.current;
+    if (!main || headings.length < 2) return;
+    let rafId: number | null = null;
+    const updateActive = () => {
+      rafId = null;
+      const pm = editorContainerRef.current?.querySelector('.ProseMirror');
+      if (!pm) return;
+      const headingEls = pm.querySelectorAll('h1, h2, h3');
+      const threshold = main.getBoundingClientRect().top + 96;
+      let currentIdx = 0;
+      headingEls.forEach((el, i) => {
+        if (el.getBoundingClientRect().top <= threshold) {
+          currentIdx = i;
+        }
+      });
+      setActiveHeadingIdx(currentIdx);
+    };
+    const onScroll = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(updateActive);
+    };
+    main.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      main.removeEventListener('scroll', onScroll);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [headings.length, activePage?.id]);
+
+  const triggerFocusEditor = useCallback(
+    (pos: 'start' | 'end') => {
+      if (activePage?.locked) return;
+      setFocusRequest((prev) => ({ nonce: prev.nonce + 1, pos }));
+    },
+    [activePage?.locked]
+  );
+
+  const scrollToHeading = useCallback((headingIdx: number) => {
+    const pm = editorContainerRef.current?.querySelector('.ProseMirror');
+    if (!pm) return;
+    const headingEls = pm.querySelectorAll('h1, h2, h3');
+    const target = headingEls[headingIdx];
+    if (target instanceof HTMLElement) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setActiveHeadingIdx(headingIdx);
+    }
   }, []);
 
   const renderInlineDatabase = useCallback(
     (databaseId: string) => (
-      <DatabaseSurface
-        databaseId={databaseId}
-        inline
-        readOnly={activePage?.locked ?? false}
-      />
+      <Suspense fallback={<PageBodyFallback />}>
+        <DatabaseSurface
+          databaseId={databaseId}
+          inline
+          readOnly={activePage?.locked ?? false}
+        />
+      </Suspense>
     ),
     [activePage?.locked]
   );
+
+  if (isHydrating) {
+    return (
+      <main className="flex-1 overflow-y-auto bg-[var(--background)]">
+        <div className="mx-auto max-w-[820px] px-6 pt-20 sm:px-14">
+          <div className="h-9 w-64 animate-pulse rounded-md bg-[var(--surface-hover)]" />
+          <div className="mt-6 space-y-3">
+            <div className="h-4 w-full animate-pulse rounded bg-[var(--surface-hover)]/70" />
+            <div className="h-4 w-5/6 animate-pulse rounded bg-[var(--surface-hover)]/70" />
+            <div className="h-4 w-2/3 animate-pulse rounded bg-[var(--surface-hover)]/70" />
+          </div>
+        </div>
+      </main>
+    );
+  }
 
   if (!activePage || activePage.trashedAt !== null) {
     return (
@@ -71,34 +192,111 @@ export const PageView: React.FC = () => {
   const isWide = activePage.fullWidth || activePage.kind === 'database';
   const columnWidthClass = isWide
     ? 'max-w-none px-6 sm:px-[96px]'
-    : 'max-w-[708px] mx-auto px-6 sm:px-0';
+    : 'max-w-[820px] mx-auto px-6 sm:px-14';
 
   return (
     <EditorBridgeProvider renderInlineDatabase={renderInlineDatabase}>
-      <main className="flex-1 overflow-y-auto bg-[var(--background)]">
+      <main ref={mainRef} className="relative flex-1 overflow-y-auto bg-[var(--background)]">
         {/* Single-sheet unified Notion scroll: Cover -> Icon -> Title -> Properties -> Backlinks -> Body */}
-        <PageHeader page={activePage} backlinks={backlinks} onTitleEnter={focusEditor} />
+        <PageHeader
+          page={activePage}
+          backlinks={backlinks}
+          onTitleEnter={() => triggerFocusEditor('start')}
+        />
+
+        {/* Notion Signature Right-Margin Heading Tick Outline */}
+        {headings.length >= 2 && (
+          <div
+            onMouseEnter={() => setOutlineOpen(true)}
+            onMouseLeave={() => setOutlineOpen(false)}
+            className="fixed right-4 top-28 z-20 hidden xl:block"
+          >
+            <div className="flex flex-col items-end gap-2 py-2 pl-4 pr-1">
+              {headings.slice(0, 14).map((h) => {
+                const isActive = h.index === activeHeadingIdx;
+                return (
+                  <button
+                    key={h.index}
+                    type="button"
+                    aria-label={`Jump to ${h.text}`}
+                    onFocus={() => setOutlineOpen(true)}
+                    onClick={() => scrollToHeading(h.index)}
+                    style={{ width: h.level === 1 ? 18 : h.level === 2 ? 13 : 9 }}
+                    className={`h-[2px] rounded-full transition-colors ${
+                      isActive
+                        ? 'bg-[var(--foreground)]'
+                        : 'bg-[var(--muted-foreground)]/35 hover:bg-[var(--foreground)]'
+                    }`}
+                  />
+                );
+              })}
+            </div>
+
+            {outlineOpen && (
+              <div className="absolute right-0 top-0 w-56 max-h-[60vh] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--popover-bg)] p-2 notion-popover">
+                <div className="mb-1 px-2 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
+                  On this page
+                </div>
+                <div className="space-y-0.5">
+                  {headings.map((h) => {
+                    const isActive = h.index === activeHeadingIdx;
+                    return (
+                      <button
+                        key={h.index}
+                        type="button"
+                        onClick={() => {
+                          scrollToHeading(h.index);
+                          setOutlineOpen(false);
+                        }}
+                        style={{ paddingLeft: `${8 + (h.level - 1) * 10}px` }}
+                        className={`block w-full truncate rounded px-2 py-1 text-left text-[12px] transition-colors ${
+                          isActive
+                            ? 'bg-[var(--surface-hover)] font-medium text-[var(--foreground)]'
+                            : 'text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]'
+                        }`}
+                      >
+                        {h.text}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {linkedDbId ? (
           <div className={`${columnWidthClass} mt-5 pb-[30vh]`}>
-            <DatabaseSurface databaseId={linkedDbId} readOnly={activePage.locked} />
+            <Suspense fallback={<PageBodyFallback />}>
+              <DatabaseSurface
+                databaseId={linkedDbId}
+                readOnly={activePage.locked}
+                searchTrigger={dbSearchTrigger}
+              />
+            </Suspense>
           </div>
         ) : (
           <div ref={editorContainerRef} className={`${columnWidthClass} mt-4`}>
-            <NotionEditor
-              key={activePage.id}
-              pageId={activePage.id}
-              content={activePage.content}
-              readOnly={activePage.locked}
-              fontStyle={activePage.fontStyle}
-              smallText={activePage.smallText}
-              onChange={(nextDoc) => updatePage(activePage.id, { content: nextDoc })}
-            />
+            <Suspense fallback={<PageBodyFallback />}>
+              <NotionEditor
+                key={`${activePage.id}-${workspaceResetEpoch}`}
+                pageId={activePage.id}
+                content={activePage.content}
+                readOnly={activePage.locked}
+                fontStyle={activePage.fontStyle}
+                smallText={activePage.smallText}
+                focusTrigger={focusRequest.nonce}
+                focusPosition={focusRequest.pos}
+                findTrigger={findTrigger}
+                findReplaceTrigger={findReplaceTrigger}
+                onChange={(nextDoc) => updatePage(activePage.id, { content: nextDoc })}
+              />
+            </Suspense>
             {/* Signature Notion 30vh clickable bottom breathing space */}
             <div
               role="presentation"
-              onClick={focusEditor}
-              className="h-[30vh] w-full cursor-text"
+              onClick={() => triggerFocusEditor('end')}
+              className={`h-[30vh] w-full ${activePage.locked ? 'cursor-default' : 'cursor-text'}`}
             />
           </div>
         )}

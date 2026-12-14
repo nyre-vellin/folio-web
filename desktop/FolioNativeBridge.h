@@ -23,6 +23,7 @@ public:
         const QString& base64Data
     );
     Q_INVOKABLE QString loadAssetDataUrl(const QString& assetId) const;
+    Q_INVOKABLE bool deleteAsset(const QString& assetId);
 
     Q_INVOKABLE QString chooseSyncFolder();
     Q_INVOKABLE QString getSavedSyncFolder() const;

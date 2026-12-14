@@ -35,6 +35,7 @@ export interface RawFolioNativeObject {
     cb: (uri: string) => void
   ) => void;
   loadAssetDataUrl: (assetId: string, cb: (dataUrl: string) => void) => void;
+  deleteAsset?: (assetId: string, cb: (ok: boolean) => void) => void;
   chooseSyncFolder: (cb: (folderPath: string) => void) => void;
   getSavedSyncFolder: (cb: (folderPath: string) => void) => void;
   mirrorMarkdownFiles: (
@@ -61,13 +62,16 @@ declare global {
   }
 }
 
+let resolvedNullBridge = false;
+
 export function isQtDesktopEnvironment(): boolean {
-  if (typeof window === 'undefined') return false;
-  return Boolean(window.__FOLIO_QT_DESKTOP__ || window.folioNative || window.__folioNativeReady);
+  if (typeof window === 'undefined' || resolvedNullBridge) return false;
+  if (window.folioNative) return true;
+  return Boolean(window.__FOLIO_QT_DESKTOP__ || window.__folioNativeReady);
 }
 
-export async function waitForQtNativeBridge(timeoutMs = 1200): Promise<RawFolioNativeObject | null> {
-  if (typeof window === 'undefined') return null;
+export async function waitForQtNativeBridge(timeoutMs = 2000): Promise<RawFolioNativeObject | null> {
+  if (typeof window === 'undefined' || resolvedNullBridge) return null;
   if (window.folioNative) return window.folioNative;
   if (!window.__folioNativeReady) return null;
 
@@ -76,8 +80,11 @@ export async function waitForQtNativeBridge(timeoutMs = 1200): Promise<RawFolioN
       window.__folioNativeReady,
       new Promise<null>((resolve) => window.setTimeout(() => resolve(null), timeoutMs)),
     ]);
-    return result ?? window.folioNative ?? null;
+    const bridge = result ?? window.folioNative ?? null;
+    if (!bridge) resolvedNullBridge = true;
+    return bridge;
   } catch {
+    resolvedNullBridge = true;
     return null;
   }
 }
@@ -151,6 +158,14 @@ export async function qtLoadAssetDataUrl(assetId: string): Promise<string | null
   if (!bridge) return null;
   return new Promise((resolve) => {
     bridge.loadAssetDataUrl(assetId, (dataUrl) => resolve(dataUrl || null));
+  });
+}
+
+export async function qtDeleteAsset(assetId: string): Promise<boolean> {
+  const bridge = await waitForQtNativeBridge();
+  if (!bridge?.deleteAsset) return false;
+  return new Promise((resolve) => {
+    bridge.deleteAsset?.(assetId, (ok) => resolve(Boolean(ok)));
   });
 }
 

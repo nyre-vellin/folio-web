@@ -14,10 +14,12 @@
 #include <QGuiApplication>
 #include <QKeySequence>
 #include <QPalette>
+#include <QPointer>
 #include <QSettings>
 #include <QShortcut>
 #include <QStandardPaths>
 #include <QStyleHints>
+#include <QTimer>
 #include <QUrl>
 #include <QWebChannel>
 #include <QWebEngineDownloadRequest>
@@ -65,8 +67,10 @@ protected:
     bool acceptNavigationRequest(const QUrl& url, NavigationType type, bool isMainFrame) override
     {
         Q_UNUSED(type);
-        if (url.scheme() == QLatin1String(FolioSchemeHandler::kSchemeName)
-            || url.scheme() == QLatin1String("data")
+        if (url.scheme() == QLatin1String(FolioSchemeHandler::kSchemeName)) {
+            return url.host() == QLatin1String(FolioSchemeHandler::kHostName);
+        }
+        if (url.scheme() == QLatin1String("data")
             || url.scheme() == QLatin1String("blob")
             || url.scheme() == QLatin1String("about")) {
             return true;
@@ -231,6 +235,14 @@ void DesktopMainWindow::injectWebChannelBootstrap(QWebEngineProfile* profile)
 
     const QString bootstrapSource = qwcSource + QStringLiteral(R"JS(
 ;(function () {
+  var hasTransport = Boolean(
+    window.folioNative ||
+    (typeof QWebChannel !== 'undefined' && window.qt && window.qt.webChannelTransport)
+  );
+  if (!hasTransport) {
+    window.__folioNativeReady = Promise.resolve(null);
+    return;
+  }
   window.__FOLIO_QT_DESKTOP__ = true;
   window.__folioNativeReady = new Promise(function (resolve) {
     if (window.folioNative) {
@@ -308,5 +320,20 @@ void DesktopMainWindow::saveWindowState() const
 void DesktopMainWindow::closeEvent(QCloseEvent* event)
 {
     saveWindowState();
+    if (!m_allowCloseAfterFlush && m_webView && m_webView->page()) {
+        m_allowCloseAfterFlush = true;
+        event->ignore();
+        QPointer<DesktopMainWindow> guard(this);
+        m_webView->page()->runJavaScript(
+            QStringLiteral("window.__folioFlushPersistence && window.__folioFlushPersistence()"),
+            [guard](const QVariant&) {
+                if (!guard) {
+                    return;
+                }
+                QTimer::singleShot(120, guard.data(), &QWidget::close);
+            }
+        );
+        return;
+    }
     QMainWindow::closeEvent(event);
 }

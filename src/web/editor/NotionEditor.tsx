@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { NodeSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
 import { StarterKit } from '@tiptap/starter-kit';
 import { Placeholder } from '@tiptap/extension-placeholder';
@@ -12,6 +13,7 @@ import {
   ArrowDown,
   ArrowUp,
   Bold,
+  Bookmark,
   CheckSquare,
   ChevronDown,
   ChevronRight,
@@ -19,6 +21,7 @@ import {
   Columns2,
   Columns3,
   Copy,
+  Eraser,
   FileText,
   GripVertical,
   Heading1,
@@ -30,31 +33,65 @@ import {
   Link2,
   List,
   ListOrdered,
+  ListTree,
   Minus,
+  Palette,
   Plus,
   Quote,
+  Replace,
+  Search,
   Strikethrough,
+  Table,
   Table2,
   Trash2,
   Type,
   Underline as UnderlineIcon,
+  X,
 } from 'lucide-react';
 import type { NotionColor, PageFontStyle, RichDocNode } from '../types';
 import { importMarkdownToPageDraft } from '../core/markdownCodec';
 import { NOTION_COLOR_ORDER, NOTION_COLORS } from '../core/palette';
 import { saveAssetBlob } from '../core/storage';
-import { useWorkspace } from '../store/WorkspaceContext';
+import { useWorkspaceActions } from '../store/WorkspaceContext';
+import { PageIcon } from '../components/common/EmojiPicker';
 import {
+  BlockColorExtension,
+  BookmarkExtension,
   CalloutExtension,
+  collectFindMatches,
   ColumnExtension,
   ColumnListExtension,
+  FindHighlightExtension,
+  findHighlightPluginKey,
   InlineDatabaseExtension,
   KeyboardErgonomicsExtension,
   NotionCodeBlockExtension,
   NotionImageExtension,
+  SimpleTableExtension,
+  TableOfContentsExtension,
   ToggleExtension,
   WikilinkExtension,
 } from './extensions';
+
+function normalizeSafeLinkHref(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^(javascript|data|vbscript):/i.test(trimmed) || trimmed.startsWith('//')) return null;
+  if (/^(https?:\/\/|mailto:|\/|#)/i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+function getActiveBlockLabel(editor: Editor): string {
+  if (editor.isActive('heading', { level: 1 })) return 'Heading 1';
+  if (editor.isActive('heading', { level: 2 })) return 'Heading 2';
+  if (editor.isActive('heading', { level: 3 })) return 'Heading 3';
+  if (editor.isActive('taskList')) return 'To-do list';
+  if (editor.isActive('bulletList')) return 'Bulleted list';
+  if (editor.isActive('orderedList')) return 'Numbered list';
+  if (editor.isActive('blockquote')) return 'Quote';
+  if (editor.isActive('codeBlock')) return 'Code';
+  return 'Text';
+}
 
 interface NotionEditorProps {
   pageId: string;
@@ -64,10 +101,16 @@ interface NotionEditorProps {
   smallText: boolean;
   onChange: (nextDoc: RichDocNode) => void;
   focusTrigger?: number;
+  focusPosition?: 'start' | 'end';
+  findTrigger?: number;
+  findReplaceTrigger?: number;
 }
+
+type SlashCategory = 'Basic blocks' | 'Media & Embeds' | 'Database' | 'Layout';
 
 interface SlashCommandItem {
   id: string;
+  category: SlashCategory;
   label: string;
   description: string;
   keywords: string[];
@@ -83,7 +126,8 @@ interface HoveredBlockInfo {
 }
 
 interface FloatingPos {
-  top: number;
+  top?: number;
+  bottom?: number;
   left: number;
 }
 
@@ -95,13 +139,34 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
   smallText,
   onChange,
   focusTrigger,
+  focusPosition = 'end',
+  findTrigger,
+  findReplaceTrigger,
 }) => {
-  const { workspace, createInlineDatabase, createPage, resolvedDark } = useWorkspace();
+  const {
+    createInlineDatabase,
+    createPage,
+    getAllActivePages,
+    registerFlushHook,
+    showToast,
+  } = useWorkspaceActions();
 
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const activeSlashOptionRef = useRef<HTMLButtonElement | null>(null);
+  const activeWikiOptionRef = useRef<HTMLButtonElement | null>(null);
   const latestPageIdRef = useRef(pageId);
   const onChangeRef = useRef(onChange);
+  const dirtyRef = useRef(false);
+  const flushTimerRef = useRef<number | null>(null);
+  const lastEmittedDocRef = useRef<RichDocNode | null>(null);
+  const prevPropContentRef = useRef<RichDocNode>(content);
+  const dismissedSlashKeyRef = useRef<string | null>(null);
+  const dismissedWikiKeyRef = useRef<string | null>(null);
+  const manualSlashTargetPosRef = useRef<number | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
+
   latestPageIdRef.current = pageId;
   onChangeRef.current = onChange;
 
@@ -116,6 +181,16 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
     height: number;
   } | null>(null);
   const editorRef = useRef<Editor | null>(null);
+
+  // In-page Find & Replace bar state
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [replaceQuery, setReplaceQuery] = useState('');
+  const [showReplace, setShowReplace] = useState(false);
+  const [findStats, setFindStats] = useState<{ count: number; active: number }>({
+    count: 0,
+    active: 0,
+  });
 
   // Slash Command menu state
   const [slashState, setSlashState] = useState<{
@@ -149,6 +224,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
     () => [
       {
         id: 'text',
+        category: 'Basic blocks',
         label: 'Text',
         description: 'Plain writing paragraph',
         keywords: ['paragraph', 'p', 'plain', 'text'],
@@ -157,6 +233,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'h1',
+        category: 'Basic blocks',
         label: 'Heading 1',
         description: 'Large section heading',
         keywords: ['h1', 'heading', 'title', 'big'],
@@ -165,6 +242,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'h2',
+        category: 'Basic blocks',
         label: 'Heading 2',
         description: 'Medium section heading',
         keywords: ['h2', 'heading', 'section'],
@@ -173,6 +251,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'h3',
+        category: 'Basic blocks',
         label: 'Heading 3',
         description: 'Small subsection heading',
         keywords: ['h3', 'heading', 'sub'],
@@ -181,6 +260,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'todo',
+        category: 'Basic blocks',
         label: 'To-do list',
         description: 'Track tasks with checkboxes',
         keywords: ['todo', 'task', 'checkbox', 'check'],
@@ -189,6 +269,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'bullet',
+        category: 'Basic blocks',
         label: 'Bulleted list',
         description: 'Simple unordered list',
         keywords: ['bullet', 'list', 'ul', 'points'],
@@ -197,6 +278,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'numbered',
+        category: 'Basic blocks',
         label: 'Numbered list',
         description: 'Ordered sequential list',
         keywords: ['number', 'ordered', 'ol', 'list'],
@@ -205,8 +287,9 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'toggle',
+        category: 'Basic blocks',
         label: 'Toggle list',
-        description: 'Collapsible section for nested blocks',
+        description: 'Collapsible section (or type >>)',
         keywords: ['toggle', 'collapse', 'accordion', 'details'],
         icon: <ChevronRight className="h-4 w-4" />,
         run: (ed) =>
@@ -215,13 +298,14 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
             .focus()
             .insertContent({
               type: 'toggle',
-              attrs: { summary: 'Toggle heading', open: true },
+              attrs: { summary: '', open: true },
               content: [{ type: 'paragraph' }],
             })
             .run(),
       },
       {
         id: 'callout',
+        category: 'Basic blocks',
         label: 'Callout',
         description: 'Highlight key notes with an icon & tint',
         keywords: ['callout', 'note', 'info', 'tip', 'box'],
@@ -239,6 +323,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'quote',
+        category: 'Basic blocks',
         label: 'Quote',
         description: 'Capture a quotation or excerpt',
         keywords: ['quote', 'blockquote', 'cite'],
@@ -247,9 +332,10 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'code',
+        category: 'Basic blocks',
         label: 'Code block',
-        description: 'Monospace snippet with copy button',
-        keywords: ['code', 'snippet', 'pre', 'terminal'],
+        description: 'Syntax-highlighted snippet with copy',
+        keywords: ['code', 'snippet', 'pre', 'terminal', 'highlight'],
         icon: <Code className="h-4 w-4" />,
         run: (ed) =>
           ed
@@ -263,6 +349,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'divider',
+        category: 'Basic blocks',
         label: 'Divider',
         description: 'Subtle hairline section separator',
         keywords: ['divider', 'hr', 'line', 'separator'],
@@ -270,25 +357,77 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
         run: (ed) => ed.chain().focus().setHorizontalRule().run(),
       },
       {
+        id: 'toc',
+        category: 'Basic blocks',
+        label: 'Table of contents',
+        description: 'Live clickable outline of page headings',
+        keywords: ['toc', 'outline', 'contents', 'headings', 'index'],
+        icon: <ListTree className="h-4 w-4" />,
+        run: (ed) => ed.chain().focus().insertContent({ type: 'tableOfContents' }).run(),
+      },
+      {
         id: 'image',
+        category: 'Media & Embeds',
         label: 'Image (Local)',
-        description: 'Embed an image file offline',
+        description: 'Embed an image file offline with caption',
         keywords: ['image', 'photo', 'picture', 'upload'],
         icon: <ImageIcon className="h-4 w-4" />,
         run: (_ed, triggerUpload) => triggerUpload(),
       },
       {
+        id: 'bookmark',
+        category: 'Media & Embeds',
+        label: 'Web bookmark',
+        description: 'Save a rich link card with title & notes',
+        keywords: ['bookmark', 'link', 'url', 'web', 'embed', 'card'],
+        icon: <Bookmark className="h-4 w-4" />,
+        run: (ed) =>
+          ed
+            .chain()
+            .focus()
+            .insertContent({
+              type: 'bookmark',
+              attrs: { url: '', title: '', description: '' },
+            })
+            .run(),
+      },
+      {
+        id: 'simple-table',
+        category: 'Database',
+        label: 'Simple table',
+        description: 'Minimal inline tabular grid of cells',
+        keywords: ['simple table', 'table', 'grid', 'cells', 'rows'],
+        icon: <Table className="h-4 w-4" />,
+        run: (ed) =>
+          ed
+            .chain()
+            .focus()
+            .insertContent({
+              type: 'simpleTable',
+              attrs: {
+                hasHeader: true,
+                rows: [
+                  ['Column 1', 'Column 2', 'Column 3'],
+                  ['', '', ''],
+                ],
+              },
+            })
+            .run(),
+      },
+      {
         id: 'inline-db',
+        category: 'Database',
         label: 'Database — Inline',
-        description: 'Embed an interactive Table & Board database',
-        keywords: ['database', 'table', 'board', 'kanban', 'inline', 'db'],
+        description: 'Structured Table, Board, Gallery, List & Calendar',
+        keywords: ['database', 'board', 'kanban', 'inline', 'db', 'calendar'],
         icon: <Table2 className="h-4 w-4" />,
         run: (_ed, _upload, createDb) => createDb(),
       },
       {
         id: 'columns-2',
+        category: 'Layout',
         label: '2 columns',
-        description: 'Place blocks side-by-side in 2 columns',
+        description: 'Resizable 2-column side-by-side layout',
         keywords: ['2', '2col', 'two', 'columns', 'col', 'layout', 'split'],
         icon: <Columns2 className="h-4 w-4" />,
         run: (ed) =>
@@ -306,8 +445,9 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       },
       {
         id: 'columns-3',
+        category: 'Layout',
         label: '3 columns',
-        description: 'Place blocks side-by-side in 3 columns',
+        description: 'Resizable 3-column side-by-side layout',
         keywords: ['3', '3col', 'three', 'columns', 'col', 'layout', 'grid'],
         icon: <Columns3 className="h-4 w-4" />,
         run: (ed) =>
@@ -340,13 +480,56 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
   }, [slashCommands, slashState.query]);
 
   const filteredWikiPages = useMemo(() => {
+    if (!wikiState.open) return [];
     const q = wikiState.query.trim().toLowerCase();
-    const list = Object.values(workspace.pages).filter((p) => p.trashedAt === null);
+    const list = getAllActivePages();
     if (!q) return list.slice(0, 8);
     return list
       .filter((p) => (p.title || 'Untitled').toLowerCase().includes(q))
       .slice(0, 8);
-  }, [workspace.pages, wikiState.query]);
+  }, [getAllActivePages, wikiState.open, wikiState.query]);
+
+  const flushEditorUpdate = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const ed = editorRef.current;
+    if (!dirtyRef.current || !ed || ed.isDestroyed) return;
+    dirtyRef.current = false;
+    const doc = ed.getJSON() as RichDocNode;
+    lastEmittedDocRef.current = doc;
+    onChangeRef.current(doc);
+  }, []);
+
+  const scheduleEditorUpdate = useCallback(() => {
+    dirtyRef.current = true;
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+    }
+    flushTimerRef.current = window.setTimeout(() => {
+      flushTimerRef.current = null;
+      flushEditorUpdate();
+    }, 180);
+  }, [flushEditorUpdate]);
+
+  const insertImageFile = useCallback(
+    async (file: File) => {
+      const originPageId = latestPageIdRef.current;
+      try {
+        const assetUri = await saveAssetBlob(file);
+        const ed = editorRef.current;
+        if (!ed || ed.isDestroyed || latestPageIdRef.current !== originPageId) return;
+        ed.chain()
+          .focus()
+          .setImage({ src: assetUri, alt: file.name || 'Image' })
+          .run();
+      } catch {
+        showToast('Failed to save image locally');
+      }
+    },
+    [showToast]
+  );
 
   const editor = useEditor({
     extensions: [
@@ -354,7 +537,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
         codeBlock: false,
         heading: { levels: [1, 2, 3] },
         link: {
-          openOnClick: true,
+          openOnClick: false,
           HTMLAttributes: {
             rel: 'noopener noreferrer',
             class: 'notion-link',
@@ -363,11 +546,15 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
         underline: {},
       }),
       Placeholder.configure({
+        includeChildren: true,
         placeholder: ({ node }) => {
           if (node.type.name === 'heading') {
             return `Heading ${node.attrs.level ?? 1}`;
           }
-          return "Press '/' for commands, or '[[' to link a page...";
+          if (node.type.name === 'paragraph') {
+            return "Press '/' for commands, or '[[' to link a page...";
+          }
+          return '';
         },
       }),
       TaskList,
@@ -376,14 +563,19 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       Color,
       Highlight.configure({ multicolor: true }),
       NotionImageExtension.configure({ inline: false, allowBase64: true }),
+      BlockColorExtension,
       Typography,
       CalloutExtension,
       ToggleExtension,
       NotionCodeBlockExtension,
       WikilinkExtension,
       InlineDatabaseExtension,
+      SimpleTableExtension,
+      BookmarkExtension,
+      TableOfContentsExtension,
       ColumnExtension,
       ColumnListExtension,
+      FindHighlightExtension,
       KeyboardErgonomicsExtension,
     ],
     content,
@@ -392,6 +584,27 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       attributes: {
         class: 'notion-prosemirror focus:outline-none',
         spellcheck: 'true',
+      },
+      handleClick: (_view, _pos, event) => {
+        if ((event.metaKey || event.ctrlKey) && event.target instanceof HTMLElement) {
+          const anchor = event.target.closest('a.notion-link');
+          if (anchor instanceof HTMLAnchorElement && anchor.href) {
+            event.preventDefault();
+            window.open(anchor.href, '_blank', 'noopener,noreferrer');
+            return true;
+          }
+        }
+        return false;
+      },
+      handleDrop: (_view, event, _slice, moved) => {
+        if (moved || !event.dataTransfer) return false;
+        const imageFile = Array.from(event.dataTransfer.files).find((f) =>
+          f.type.startsWith('image/')
+        );
+        if (!imageFile) return false;
+        event.preventDefault();
+        void insertImageFile(imageFile);
+        return true;
       },
       handlePaste: (_view, event) => {
         const clipboard = event.clipboardData;
@@ -407,22 +620,17 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
 
         if (imageFile) {
           event.preventDefault();
-          void saveAssetBlob(imageFile).then((assetUri) => {
-            editorRef.current
-              ?.chain()
-              .focus()
-              .setImage({ src: assetUri, alt: imageFile.name || 'Pasted image' })
-              .run();
-          });
+          void insertImageFile(imageFile);
           return true;
         }
 
-        // 2. Smart Markdown paste -> parse clean Markdown text into native Notion blocks
+        // 2. Smart Markdown paste (never inside codeBlock)
         const htmlText = clipboard.getData('text/html');
         const plainText = clipboard.getData('text/plain');
         if (
           plainText &&
           !htmlText &&
+          !editorRef.current?.isActive('codeBlock') &&
           /(^|\n)(#{1,3}\s|-\s\[[ xX]\]\s|[-*]\s|\d+\.\s|>\s|```)/m.test(plainText)
         ) {
           const draft = importMarkdownToPageDraft(plainText, '');
@@ -437,25 +645,72 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
         return false;
       },
     },
-    onUpdate: ({ editor: ed }) => {
-      onChangeRef.current(ed.getJSON() as RichDocNode);
+    onBlur: () => {
+      flushEditorUpdate();
+      manualSlashTargetPosRef.current = null;
+      setSlashState((s) => (s.open ? { ...s, open: false } : s));
+      setWikiState((s) => (s.open ? { ...s, open: false } : s));
+    },
+    onUpdate: () => {
+      scheduleEditorUpdate();
+      setHoveredBlock((prev) => {
+        if (!prev || !editorRef.current) return prev;
+        const node = editorRef.current.state.doc.nodeAt(prev.pos);
+        if (!node) return null;
+        return node.nodeSize === prev.nodeSize ? prev : { ...prev, nodeSize: node.nodeSize };
+      });
     },
   });
 
   editorRef.current = editor;
 
-  // Sync content when switching pages
+  useEffect(() => registerFlushHook(flushEditorUpdate), [registerFlushHook, flushEditorUpdate]);
+
+  // Flush pending edits cleanly on unmount or page hide
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flushEditorUpdate();
+    };
+    window.addEventListener('beforeunload', flushEditorUpdate);
+    window.addEventListener('pagehide', flushEditorUpdate);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('beforeunload', flushEditorUpdate);
+      window.removeEventListener('pagehide', flushEditorUpdate);
+      document.removeEventListener('visibilitychange', onVis);
+      if (hoverRafRef.current !== null) {
+        window.cancelAnimationFrame(hoverRafRef.current);
+      }
+      flushEditorUpdate();
+    };
+  }, [flushEditorUpdate]);
+
+  // Sync content when switching pages OR when external reset/import replaces content
   const mountedPageIdRef = useRef<string>(pageId);
   useEffect(() => {
     if (!editor) return;
-    if (mountedPageIdRef.current !== pageId) {
+    const pageChanged = mountedPageIdRef.current !== pageId;
+    const externalContentReplaced =
+      content !== prevPropContentRef.current && content !== lastEmittedDocRef.current;
+    prevPropContentRef.current = content;
+
+    if (pageChanged || externalContentReplaced) {
       mountedPageIdRef.current = pageId;
+      dirtyRef.current = false;
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
       editor.commands.setContent(content, { emitUpdate: false });
       setHoveredBlock(null);
       setBlockMenuOpen(false);
       setSlashState((s) => ({ ...s, open: false }));
       setWikiState((s) => ({ ...s, open: false }));
       setBubbleState((s) => ({ ...s, open: false, subMenu: 'none' }));
+      setFindOpen(false);
+      setFindQuery('');
+      setFindStats({ count: 0, active: 0 });
+      manualSlashTargetPosRef.current = null;
     }
   }, [editor, pageId, content]);
 
@@ -468,15 +723,178 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       setWikiState((s) => ({ ...s, open: false }));
       setBubbleState((s) => ({ ...s, open: false }));
       setBlockMenuOpen(false);
+      setShowReplace(false);
     }
   }, [editor, readOnly]);
 
   // Focus editor when user hits Enter in Title or clicks bottom canvas spacer
   useEffect(() => {
     if (editor && focusTrigger && focusTrigger > 0 && !readOnly) {
-      editor.commands.focus('end');
+      editor.commands.focus(focusPosition === 'start' ? 'start' : 'end');
     }
-  }, [editor, focusTrigger, readOnly]);
+  }, [editor, focusTrigger, focusPosition, readOnly]);
+
+  const scrollToMatchPos = useCallback(
+    (from: number) => {
+      if (!editor || editor.isDestroyed) return;
+      try {
+        const resolved = editor.view.domAtPos(from);
+        const nodeEl =
+          resolved.node instanceof HTMLElement ? resolved.node : resolved.node.parentElement;
+        nodeEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } catch {
+        // Ignore transient DOM position errors
+      }
+    },
+    [editor]
+  );
+
+  const syncFindHighlight = useCallback(
+    (query: string, activeIndex?: number, scrollActive = false) => {
+      if (!editor || editor.isDestroyed) return;
+      const tr = editor.state.tr.setMeta(findHighlightPluginKey, {
+        query,
+        activeIndex,
+      });
+      editor.view.dispatch(tr);
+      const pluginState = findHighlightPluginKey.getState(editor.state);
+      const count = pluginState?.matches.length ?? 0;
+      const active = pluginState?.activeIndex ?? 0;
+      setFindStats({ count, active });
+      if (scrollActive && pluginState && pluginState.matches[active]) {
+        scrollToMatchPos(pluginState.matches[active].from);
+      }
+    },
+    [editor, scrollToMatchPos]
+  );
+
+  // Open In-Page Find Bar when Cmd/Ctrl+F or TopBar Find is clicked
+  useEffect(() => {
+    if (!findTrigger || findTrigger <= 0 || !editor) return;
+    const { from, to, empty } = editor.state.selection;
+    let initial = findQuery;
+    if (!empty && to - from <= 80) {
+      const selectedText = editor.state.doc.textBetween(from, to, ' ').trim();
+      if (selectedText && !selectedText.includes('\n')) {
+        initial = selectedText;
+      }
+    }
+    setFindOpen(true);
+    setFindQuery(initial);
+    syncFindHighlight(initial, 0, Boolean(initial));
+    window.requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [findTrigger]);
+
+  // Open In-Page Find & Replace Bar when Cmd/Ctrl+H is pressed
+  useEffect(() => {
+    if (!findReplaceTrigger || findReplaceTrigger <= 0 || !editor) return;
+    const { from, to, empty } = editor.state.selection;
+    let initial = findQuery;
+    if (!empty && to - from <= 80) {
+      const selectedText = editor.state.doc.textBetween(from, to, ' ').trim();
+      if (selectedText && !selectedText.includes('\n')) {
+        initial = selectedText;
+      }
+    }
+    setFindOpen(true);
+    if (!readOnly) setShowReplace(true);
+    setFindQuery(initial);
+    syncFindHighlight(initial, 0, Boolean(initial));
+    window.requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [findReplaceTrigger]);
+
+  // Refresh find counter on document edits while find bar is open
+  useEffect(() => {
+    if (!editor || !findOpen) return;
+    const onDocUpdate = () => {
+      const pluginState = findHighlightPluginKey.getState(editor.state);
+      setFindStats({
+        count: pluginState?.matches.length ?? 0,
+        active: pluginState?.activeIndex ?? 0,
+      });
+    };
+    editor.on('update', onDocUpdate);
+    return () => {
+      editor.off('update', onDocUpdate);
+    };
+  }, [editor, findOpen]);
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+    setShowReplace(false);
+    setFindStats({ count: 0, active: 0 });
+    if (editor && !editor.isDestroyed) {
+      editor.view.dispatch(
+        editor.state.tr.setMeta(findHighlightPluginKey, { query: '', activeIndex: 0 })
+      );
+      if (!readOnly) editor.commands.focus();
+    }
+  }, [editor, readOnly]);
+
+  // Capture Escape when Find bar is open so it closes before SidePeek or modals
+  useEffect(() => {
+    if (!findOpen) return;
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeFindBar();
+      }
+    };
+    window.addEventListener('keydown', onEscape, { capture: true });
+    return () => window.removeEventListener('keydown', onEscape, { capture: true });
+  }, [findOpen, closeFindBar]);
+
+  const stepFindMatch = (delta: 1 | -1) => {
+    if (!editor || findStats.count === 0) return;
+    const nextIdx = (findStats.active + delta + findStats.count) % findStats.count;
+    syncFindHighlight(findQuery, nextIdx, true);
+  };
+
+  const handleReplaceCurrent = () => {
+    if (!editor || readOnly || !findQuery.trim()) return;
+    const pluginState = findHighlightPluginKey.getState(editor.state);
+    const activeMatch = pluginState?.matches[pluginState.activeIndex];
+    if (!activeMatch) return;
+    const tr = editor.state.tr.insertText(replaceQuery, activeMatch.from, activeMatch.to);
+    tr.setMeta(findHighlightPluginKey, { query: findQuery, activeIndex: pluginState.activeIndex });
+    editor.view.dispatch(tr);
+    const nextState = findHighlightPluginKey.getState(editor.state);
+    setFindStats({
+      count: nextState?.matches.length ?? 0,
+      active: nextState?.activeIndex ?? 0,
+    });
+    if (nextState && nextState.matches[nextState.activeIndex]) {
+      scrollToMatchPos(nextState.matches[nextState.activeIndex].from);
+    }
+  };
+
+  const handleReplaceAll = () => {
+    if (!editor || readOnly || !findQuery.trim()) return;
+    const matches = collectFindMatches(editor.state.doc, findQuery);
+    if (matches.length === 0) return;
+    const tr = editor.state.tr;
+    for (let i = matches.length - 1; i >= 0; i -= 1) {
+      const m = matches[i];
+      tr.insertText(replaceQuery, m.from, m.to);
+    }
+    tr.setMeta(findHighlightPluginKey, { query: findQuery, activeIndex: 0 });
+    editor.view.dispatch(tr);
+    const nextState = findHighlightPluginKey.getState(editor.state);
+    setFindStats({
+      count: nextState?.matches.length ?? 0,
+      active: nextState?.activeIndex ?? 0,
+    });
+    showToast(`Replaced ${matches.length} occurrence${matches.length === 1 ? '' : 's'}`);
+  };
 
   const computePopupCoords = useCallback(
     (pos: number, alignCenter = false): FloatingPos => {
@@ -484,14 +902,20 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       const coords = editor.view.coordsAtPos(pos);
       const rect = wrapperRef.current.getBoundingClientRect();
       const rawLeft = coords.left - rect.left;
+      const menuWidth = alignCenter ? 140 : 288;
+      const clampedLeft = Math.max(0, Math.min(rawLeft, Math.max(0, rect.width - menuWidth)));
       const spaceBelow = window.innerHeight - coords.bottom;
       const estimatedMenuHeight = 320;
-      const top =
-        spaceBelow < estimatedMenuHeight && coords.top > estimatedMenuHeight
-          ? coords.top - rect.top - estimatedMenuHeight - 6
-          : coords.bottom - rect.top + 6;
-      const clampedLeft = Math.max(0, Math.min(rawLeft, Math.max(0, rect.width - (alignCenter ? 140 : 280))));
-      return { top, left: clampedLeft };
+      if (spaceBelow < estimatedMenuHeight && coords.top > estimatedMenuHeight) {
+        return {
+          bottom: rect.bottom - coords.top + 6,
+          left: clampedLeft,
+        };
+      }
+      return {
+        top: coords.bottom - rect.top + 6,
+        left: clampedLeft,
+      };
     },
     [editor]
   );
@@ -510,17 +934,31 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       const { from, to, empty } = state.selection;
 
       // 1. Floating Selection Bubble Toolbar
-      if (!empty && from < to && wrapperRef.current) {
+      if (
+        !empty &&
+        from < to &&
+        !(state.selection instanceof NodeSelection) &&
+        !editor.isActive('codeBlock') &&
+        wrapperRef.current
+      ) {
         const startCoords = editor.view.coordsAtPos(from);
         const endCoords = editor.view.coordsAtPos(to);
         const rect = wrapperRef.current.getBoundingClientRect();
         const midX = (startCoords.left + endCoords.right) / 2 - rect.left;
-        const topY = Math.min(startCoords.top, endCoords.top) - rect.top - 48;
+        const selectionTop = Math.min(startCoords.top, endCoords.top);
+        const selectionBottom = Math.max(startCoords.bottom, endCoords.bottom);
+        const placeBelow = selectionTop - 52 < 52;
+        const topY = placeBelow ? selectionBottom - rect.top + 8 : selectionTop - rect.top - 48;
+        const halfToolbar = Math.min(168, Math.max(80, rect.width / 2 - 8));
+        const clampedLeft = Math.max(
+          halfToolbar,
+          Math.min(midX, Math.max(halfToolbar, rect.width - halfToolbar))
+        );
         setBubbleState((prev) => ({
           open: true,
           pos: {
-            top: Math.max(-44, topY),
-            left: Math.max(16, Math.min(midX, Math.max(16, rect.width - 16))),
+            top: topY,
+            left: clampedLeft,
           },
           subMenu: prev.open ? prev.subMenu : 'none',
         }));
@@ -537,9 +975,27 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
 
       const $from = state.selection.$from;
       if ($from.parent.type.name === 'codeBlock') {
+        manualSlashTargetPosRef.current = null;
         setSlashState((s) => (s.open ? { ...s, open: false } : s));
         setWikiState((s) => (s.open ? { ...s, open: false } : s));
         return;
+      }
+
+      if (manualSlashTargetPosRef.current !== null) {
+        if (
+          empty &&
+          from === manualSlashTargetPosRef.current &&
+          $from.parent.textContent === ''
+        ) {
+          const pos = computePopupCoords(from);
+          setSlashState((prev) =>
+            prev.open && prev.from === from && prev.to === from && prev.query === ''
+              ? prev
+              : { open: true, query: '', from, to: from, pos, activeIdx: 0 }
+          );
+          return;
+        }
+        manualSlashTargetPosRef.current = null;
       }
 
       const textBefore = $from.parent.textBetween(0, $from.parentOffset, '\uFFFC', '\uFFFC');
@@ -548,17 +1004,32 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       const wikiMatch = /\[\[([^\[\]\n]{0,40})$/.exec(textBefore);
       if (wikiMatch) {
         const matchStart = from - wikiMatch[0].length;
+        const tokenKey = `${matchStart}:${wikiMatch[1]}`;
         setSlashState((s) => (s.open ? { ...s, open: false } : s));
-        setWikiState({
-          open: true,
-          query: wikiMatch[1],
-          from: matchStart,
-          to: from,
-          pos: computePopupCoords(from),
-          activeIdx: 0,
+        if (dismissedWikiKeyRef.current === tokenKey) return;
+        dismissedWikiKeyRef.current = null;
+        const pos = computePopupCoords(from);
+        setWikiState((prev) => {
+          if (
+            prev.open &&
+            prev.from === matchStart &&
+            prev.to === from &&
+            prev.query === wikiMatch[1]
+          ) {
+            return prev;
+          }
+          return {
+            open: true,
+            query: wikiMatch[1],
+            from: matchStart,
+            to: from,
+            pos,
+            activeIdx: 0,
+          };
         });
         return;
       } else {
+        dismissedWikiKeyRef.current = null;
         setWikiState((s) => (s.open ? { ...s, open: false } : s));
       }
 
@@ -567,15 +1038,30 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       if (slashMatch) {
         const slashTokenLen = slashMatch[1].length + 1;
         const matchStart = from - slashTokenLen;
-        setSlashState({
-          open: true,
-          query: slashMatch[1],
-          from: matchStart,
-          to: from,
-          pos: computePopupCoords(from),
-          activeIdx: 0,
+        const tokenKey = `${matchStart}:${slashMatch[1]}`;
+        if (dismissedSlashKeyRef.current === tokenKey) return;
+        dismissedSlashKeyRef.current = null;
+        const pos = computePopupCoords(from);
+        setSlashState((prev) => {
+          if (
+            prev.open &&
+            prev.from === matchStart &&
+            prev.to === from &&
+            prev.query === slashMatch[1]
+          ) {
+            return prev;
+          }
+          return {
+            open: true,
+            query: slashMatch[1],
+            from: matchStart,
+            to: from,
+            pos,
+            activeIdx: 0,
+          };
         });
       } else {
+        dismissedSlashKeyRef.current = null;
         setSlashState((s) => (s.open ? { ...s, open: false } : s));
       }
     };
@@ -591,6 +1077,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
   const executeSlashCommand = useCallback(
     (item: SlashCommandItem) => {
       if (!editor) return;
+      manualSlashTargetPosRef.current = null;
       editor
         .chain()
         .focus()
@@ -635,8 +1122,27 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
     [editor, wikiState.from, wikiState.to]
   );
 
+  useEffect(() => {
+    if (slashState.open) {
+      activeSlashOptionRef.current?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [slashState.open, slashState.activeIdx]);
+
+  useEffect(() => {
+    if (wikiState.open) {
+      activeWikiOptionRef.current?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [wikiState.open, wikiState.activeIdx]);
+
   // Keyboard navigation for Slash Menu & Wikilink Menu
   const handleKeyDownCapture = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (bubbleState.open && bubbleState.subMenu !== 'none' && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      setBubbleState((s) => ({ ...s, subMenu: 'none' }));
+      return;
+    }
+
     if (slashState.open) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -657,6 +1163,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
             : 0,
         }));
       } else if (e.key === 'Enter') {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (filteredSlashCommands[slashState.activeIdx]) {
           e.preventDefault();
           e.stopPropagation();
@@ -665,6 +1172,8 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        manualSlashTargetPosRef.current = null;
+        dismissedSlashKeyRef.current = `${slashState.from}:${slashState.query}`;
         setSlashState((s) => ({ ...s, open: false }));
       }
       return;
@@ -688,6 +1197,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
             : 0,
         }));
       } else if (e.key === 'Enter') {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         e.stopPropagation();
         const chosen = filteredWikiPages[wikiState.activeIdx];
@@ -704,6 +1214,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        dismissedWikiKeyRef.current = `${wikiState.from}:${wikiState.query}`;
         setWikiState((s) => ({ ...s, open: false }));
       }
     }
@@ -718,114 +1229,135 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
   }> => {
     if (!editor) return [];
     const results: Array<{ index: number; pos: number; nodeSize: number; el: HTMLElement }> = [];
-    let pos = 0;
     editor.state.doc.forEach((node, offset, index) => {
       const dom = editor.view.nodeDOM(offset);
       if (dom instanceof HTMLElement) {
         results.push({ index, pos: offset, nodeSize: node.nodeSize, el: dom });
       }
-      pos = offset + node.nodeSize;
     });
-    void pos;
     return results;
   }, [editor]);
 
   const handleWrapperMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (readOnly || !editor || !wrapperRef.current || blockMenuOpen) return;
-    const blocks = getTopLevelBlocks();
-    const wrapperRect = wrapperRef.current.getBoundingClientRect();
-    const pointerY = e.clientY;
+    const clientY = e.clientY;
+    const targetEl = e.target as HTMLElement | null;
+    if (hoverRafRef.current !== null) return;
 
-    for (const blk of blocks) {
-      const r = blk.el.getBoundingClientRect();
-      if (pointerY >= r.top - 4 && pointerY <= r.bottom + 6) {
-        const topOffset = r.top - wrapperRect.top;
-        if (!hoveredBlock || hoveredBlock.index !== blk.index || Math.abs(hoveredBlock.top - topOffset) > 2) {
-          setHoveredBlock({
-            index: blk.index,
-            pos: blk.pos,
-            nodeSize: blk.nodeSize,
-            top: topOffset,
-          });
-        }
-        return;
+    hoverRafRef.current = window.requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      if (!editor || editor.isDestroyed || !wrapperRef.current) return;
+      const pm = editor.view.dom;
+      let blkEl = targetEl;
+      while (blkEl && blkEl.parentElement !== pm) {
+        blkEl = blkEl.parentElement;
       }
-    }
+      if (!blkEl || blkEl.parentElement !== pm) {
+        const pmRect = pm.getBoundingClientRect();
+        const hit = document.elementFromPoint(pmRect.left + 8, clientY) as HTMLElement | null;
+        blkEl = hit;
+        while (blkEl && blkEl.parentElement !== pm) {
+          blkEl = blkEl.parentElement;
+        }
+      }
+      if (!blkEl || blkEl.parentElement !== pm) return;
+      try {
+        const rawPos = editor.view.posAtDOM(blkEl, 0);
+        const $pos = editor.state.doc.resolve(rawPos);
+        const pos = $pos.depth >= 1 ? $pos.before(1) : rawPos;
+        const node = editor.state.doc.nodeAt(pos);
+        if (!node) return;
+        const index = $pos.index(0);
+        const topOffset =
+          blkEl.getBoundingClientRect().top - wrapperRef.current.getBoundingClientRect().top;
+        setHoveredBlock((prev) =>
+          prev && prev.index === index && Math.abs(prev.top - topOffset) <= 2
+            ? prev
+            : { index, pos, nodeSize: node.nodeSize, top: topOffset }
+        );
+      } catch {
+        // Ignore transient DOM/position mismatches during rapid edits
+      }
+    });
   };
 
   const handleInsertBlockBelow = () => {
     if (!editor || !hoveredBlock) return;
     const insertPos = hoveredBlock.pos + hoveredBlock.nodeSize;
+    manualSlashTargetPosRef.current = insertPos + 1;
     editor
       .chain()
       .focus()
-      .insertContentAt(insertPos, { type: 'paragraph', content: [{ type: 'text', text: '/' }] })
-      .setTextSelection(insertPos + 2)
+      .insertContentAt(insertPos, { type: 'paragraph' })
+      .setTextSelection(insertPos + 1)
       .run();
   };
 
   const reorderTopLevelBlock = (fromIdx: number, toIdx: number) => {
     if (!editor || fromIdx === toIdx) return;
-    const doc = editor.state.doc;
-    const children: typeof doc.firstChild[] = [];
-    doc.forEach((child) => {
-      children.push(child);
+    const { state, view } = editor;
+    const items: Array<{ node: NonNullable<typeof state.doc.firstChild>; pos: number }> = [];
+    state.doc.forEach((node, pos) => {
+      items.push({ node, pos });
     });
-    if (fromIdx < 0 || fromIdx >= children.length) return;
-    const [moved] = children.splice(fromIdx, 1);
+    const moved = items[fromIdx];
     if (!moved) return;
-    const clampedTo = Math.max(0, Math.min(toIdx > fromIdx ? toIdx - 1 : toIdx, children.length));
-    children.splice(clampedTo, 0, moved);
+    const targetInsertIdx = Math.max(
+      0,
+      Math.min(toIdx > fromIdx ? toIdx - 1 : toIdx, items.length - 1)
+    );
+    if (targetInsertIdx === fromIdx) return;
 
-    const jsonNodes = children.filter(Boolean).map((n) => n!.toJSON());
-    editor.commands.setContent({ type: 'doc', content: jsonNodes }, { emitUpdate: true });
+    let tr = state.tr.delete(moved.pos, moved.pos + moved.node.nodeSize);
+    let insertPos = 0;
+    for (let i = 0, remaining = 0; i < items.length; i++) {
+      if (i === fromIdx) continue;
+      if (remaining === targetInsertIdx) break;
+      insertPos += items[i].node.nodeSize;
+      remaining++;
+    }
+    tr = tr.insert(insertPos, moved.node);
+    view.dispatch(tr);
+    setHoveredBlock(null);
   };
 
   const mergeBlocksIntoColumns = (fromIdx: number, targetIdx: number) => {
     if (!editor || fromIdx === targetIdx) return;
-    const doc = editor.state.doc;
-    const children: Array<Record<string, unknown>> = [];
-    doc.forEach((child) => {
-      children.push(child.toJSON() as Record<string, unknown>);
+    const { state, view } = editor;
+    const items: Array<{ node: NonNullable<typeof state.doc.firstChild>; pos: number }> = [];
+    state.doc.forEach((node, pos) => {
+      items.push({ node, pos });
     });
-    if (
-      fromIdx < 0 ||
-      fromIdx >= children.length ||
-      targetIdx < 0 ||
-      targetIdx >= children.length
-    ) {
+    const dragged = items[fromIdx];
+    const target = items[targetIdx];
+    if (!dragged || !target || dragged.node.type.name === 'columnList') return;
+
+    const { columnList, column } = state.schema.nodes;
+    if (!columnList || !column) return;
+
+    if (target.node.type.name === 'columnList' && target.node.childCount >= 4) {
+      reorderTopLevelBlock(fromIdx, targetIdx + 1);
       return;
     }
 
-    const dragged = children[fromIdx];
-    const target = children[targetIdx];
-    if (!dragged || !target || dragged.type === 'columnList') return;
-
-    let mergedNode: Record<string, unknown>;
-    if (target.type === 'columnList' && Array.isArray(target.content)) {
-      if (target.content.length >= 3) {
-        reorderTopLevelBlock(fromIdx, targetIdx + 1);
-        return;
-      }
-      mergedNode = {
-        type: 'columnList',
-        content: [...target.content, { type: 'column', content: [dragged] }],
-      };
+    const mergedCols: Array<NonNullable<typeof state.doc.firstChild>> = [];
+    if (target.node.type.name === 'columnList') {
+      target.node.forEach((colNode) => {
+        mergedCols.push(colNode);
+      });
+      mergedCols.push(column.create(null, [dragged.node]));
     } else {
-      mergedNode = {
-        type: 'columnList',
-        content: [
-          { type: 'column', content: [target] },
-          { type: 'column', content: [dragged] },
-        ],
-      };
+      mergedCols.push(column.create(null, [target.node]));
+      mergedCols.push(column.create(null, [dragged.node]));
     }
 
-    const nextNodes = children
-      .map((node, idx) => (idx === targetIdx ? mergedNode : node))
-      .filter((_, idx) => idx !== fromIdx);
-
-    editor.commands.setContent({ type: 'doc', content: nextNodes }, { emitUpdate: true });
+    const mergedNode = columnList.create(null, mergedCols);
+    let tr = state.tr.delete(dragged.pos, dragged.pos + dragged.node.nodeSize);
+    const mappedStart = tr.mapping.map(target.pos);
+    const mappedEnd = tr.mapping.map(target.pos + target.node.nodeSize);
+    tr = tr.replaceWith(mappedStart, mappedEnd, mergedNode);
+    view.dispatch(tr);
+    setHoveredBlock(null);
   };
 
   const handleDuplicateHoveredBlock = () => {
@@ -851,38 +1383,169 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
     setHoveredBlock(null);
   };
 
+  const handleSetHoveredBlockColor = (color: NotionColor) => {
+    if (!editor || !hoveredBlock) return;
+    const { state, view } = editor;
+    const node = state.doc.nodeAt(hoveredBlock.pos);
+    if (!node) return;
+    if (node.type.name === 'callout') {
+      view.dispatch(
+        state.tr.setNodeMarkup(hoveredBlock.pos, undefined, {
+          ...node.attrs,
+          color: color === 'default' ? 'gray' : color,
+        })
+      );
+    } else if ('blockColor' in node.attrs) {
+      view.dispatch(
+        state.tr.setNodeMarkup(hoveredBlock.pos, undefined, {
+          ...node.attrs,
+          blockColor: color === 'default' ? null : color,
+        })
+      );
+    }
+    setBlockMenuOpen(false);
+  };
+
   const handleTurnHoveredBlockInto = (
-    target: 'paragraph' | 'h1' | 'h2' | 'h3' | 'bullet' | 'ordered' | 'todo' | 'quote'
+    target:
+      | 'paragraph'
+      | 'h1'
+      | 'h2'
+      | 'h3'
+      | 'bullet'
+      | 'ordered'
+      | 'todo'
+      | 'quote'
+      | 'code'
+      | 'callout'
+      | 'toggle'
   ) => {
     if (!editor || !hoveredBlock) return;
-    const focusPos = Math.min(hoveredBlock.pos + 1, editor.state.doc.content.size);
-    const chain = editor.chain().focus().setTextSelection(focusPos);
+    const node = editor.state.doc.nodeAt(hoveredBlock.pos);
+    if (!node) return;
+    const isSimpleTextBlock =
+      node.type.name === 'paragraph' ||
+      node.type.name === 'heading' ||
+      node.type.name === 'codeBlock';
+
+    if (isSimpleTextBlock && target !== 'callout' && target !== 'toggle') {
+      const focusPos = Math.min(hoveredBlock.pos + 1, editor.state.doc.content.size);
+      const chain = editor.chain().focus().setTextSelection(focusPos);
+      switch (target) {
+        case 'paragraph':
+          chain.setParagraph().run();
+          break;
+        case 'h1':
+          chain.setHeading({ level: 1 }).run();
+          break;
+        case 'h2':
+          chain.setHeading({ level: 2 }).run();
+          break;
+        case 'h3':
+          chain.setHeading({ level: 3 }).run();
+          break;
+        case 'bullet':
+          chain.toggleBulletList().run();
+          break;
+        case 'ordered':
+          chain.toggleOrderedList().run();
+          break;
+        case 'todo':
+          chain.toggleTaskList().run();
+          break;
+        case 'quote':
+          chain.toggleBlockquote().run();
+          break;
+        case 'code':
+          chain.setNode('codeBlock', { language: '' }).run();
+          break;
+      }
+      setBlockMenuOpen(false);
+      return;
+    }
+
+    const plainText =
+      node.type.name === 'toggle'
+        ? [String(node.attrs.summary ?? '').trim(), node.textContent.trim()]
+            .filter(Boolean)
+            .join(' — ')
+        : node.textContent;
+    const inlineContent =
+      isSimpleTextBlock && node.type.name !== 'codeBlock'
+        ? node.toJSON().content ?? []
+        : plainText
+        ? [{ type: 'text', text: plainText }]
+        : [];
+    const range = { from: hoveredBlock.pos, to: hoveredBlock.pos + hoveredBlock.nodeSize };
+
+    let replacement: Record<string, unknown>;
     switch (target) {
       case 'paragraph':
-        chain.setParagraph().run();
+        replacement = { type: 'paragraph', content: inlineContent };
         break;
       case 'h1':
-        chain.setHeading({ level: 1 }).run();
-        break;
       case 'h2':
-        chain.setHeading({ level: 2 }).run();
-        break;
       case 'h3':
-        chain.setHeading({ level: 3 }).run();
+        replacement = {
+          type: 'heading',
+          attrs: { level: Number(target.slice(1)) },
+          content: inlineContent,
+        };
         break;
       case 'bullet':
-        chain.toggleBulletList().run();
+        replacement = {
+          type: 'bulletList',
+          content: [{ type: 'listItem', content: [{ type: 'paragraph', content: inlineContent }] }],
+        };
         break;
       case 'ordered':
-        chain.toggleOrderedList().run();
+        replacement = {
+          type: 'orderedList',
+          content: [{ type: 'listItem', content: [{ type: 'paragraph', content: inlineContent }] }],
+        };
         break;
       case 'todo':
-        chain.toggleTaskList().run();
+        replacement = {
+          type: 'taskList',
+          content: [
+            {
+              type: 'taskItem',
+              attrs: { checked: false },
+              content: [{ type: 'paragraph', content: inlineContent }],
+            },
+          ],
+        };
         break;
       case 'quote':
-        chain.toggleBlockquote().run();
+        replacement = {
+          type: 'blockquote',
+          content: [{ type: 'paragraph', content: inlineContent }],
+        };
+        break;
+      case 'code':
+        replacement = {
+          type: 'codeBlock',
+          attrs: { language: '' },
+          content: plainText ? [{ type: 'text', text: plainText }] : [],
+        };
+        break;
+      case 'callout':
+        replacement = {
+          type: 'callout',
+          attrs: { icon: '💡', color: 'gray' },
+          content: [{ type: 'paragraph', content: inlineContent }],
+        };
+        break;
+      case 'toggle':
+        replacement = {
+          type: 'toggle',
+          attrs: { summary: plainText || 'Toggle heading', open: true },
+          content: [{ type: 'paragraph' }],
+        };
         break;
     }
+
+    editor.chain().focus().deleteRange(range).insertContentAt(hoveredBlock.pos, replacement).run();
     setBlockMenuOpen(false);
   };
 
@@ -890,9 +1553,31 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file || !editor) return;
-    const assetUri = await saveAssetBlob(file);
-    editor.chain().focus().setImage({ src: assetUri, alt: file.name }).run();
+    await insertImageFile(file);
   };
+
+  const hoveredNode = editor && hoveredBlock ? editor.state.doc.nodeAt(hoveredBlock.pos) : null;
+  const supportsBlockColor = Boolean(
+    hoveredNode && (hoveredNode.type.name === 'callout' || 'blockColor' in hoveredNode.attrs)
+  );
+  const canTurnHoveredInto = Boolean(
+    hoveredNode &&
+      !hoveredNode.isAtom &&
+      !['columnList', 'simpleTable', 'inlineDatabase', 'image', 'bookmark', 'tableOfContents', 'horizontalRule'].includes(
+        hoveredNode.type.name
+      )
+  );
+  const activeHoveredColor: NotionColor = hoveredNode
+    ? ((hoveredNode.type.name === 'callout'
+        ? hoveredNode.attrs.color
+        : hoveredNode.attrs.blockColor) as NotionColor) || 'default'
+    : 'default';
+  const blockMenuFlipUp = Boolean(
+    blockMenuOpen &&
+      hoveredBlock &&
+      wrapperRef.current &&
+      wrapperRef.current.getBoundingClientRect().top + hoveredBlock.top + 360 > window.innerHeight
+  );
 
   const fontClass =
     fontStyle === 'serif'
@@ -909,28 +1594,35 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
         if (!blockMenuOpen && draggingIndex === null) setHoveredBlock(null);
       }}
       onDragOver={(e) => {
-        if (draggingIndex === null || !wrapperRef.current) return;
+        if (draggingIndex === null || !wrapperRef.current || !editor) return;
         e.preventDefault();
         const blocks = getTopLevelBlocks();
         const wrapperRect = wrapperRef.current.getBoundingClientRect();
+        const draggedBlock = blocks.find((b) => b.index === draggingIndex);
+        const draggedNode = draggedBlock ? editor.state.doc.nodeAt(draggedBlock.pos) : null;
+        const canMergeColumns = draggedNode?.type.name !== 'columnList';
 
-        // Check right-edge horizontal drop to create a 2- or 3-column layout
-        for (const blk of blocks) {
-          const r = blk.el.getBoundingClientRect();
-          if (
-            blk.index !== draggingIndex &&
-            e.clientY >= r.top &&
-            e.clientY <= r.bottom &&
-            e.clientX >= r.right - 72
-          ) {
-            setDropColumnTarget({
-              index: blk.index,
-              top: r.top - wrapperRect.top,
-              height: Math.max(24, r.height),
-            });
-            setDropTargetIndex(null);
-            setDropIndicatorTop(null);
-            return;
+        // Check right-edge horizontal drop to create up to a 4-column layout
+        if (canMergeColumns) {
+          for (const blk of blocks) {
+            const targetNode = editor.state.doc.nodeAt(blk.pos);
+            if (targetNode?.type.name === 'columnList' && targetNode.childCount >= 4) continue;
+            const r = blk.el.getBoundingClientRect();
+            if (
+              blk.index !== draggingIndex &&
+              e.clientY >= r.top &&
+              e.clientY <= r.bottom &&
+              e.clientX >= r.right - 72
+            ) {
+              setDropColumnTarget({
+                index: blk.index,
+                top: r.top - wrapperRect.top,
+                height: Math.max(24, r.height),
+              });
+              setDropTargetIndex(null);
+              setDropIndicatorTop(null);
+              return;
+            }
           }
         }
 
@@ -948,6 +1640,11 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
           } else {
             lineTop = r.bottom - wrapperRect.top + 2;
           }
+        }
+        if (targetIdx === draggingIndex || targetIdx === draggingIndex + 1) {
+          setDropTargetIndex(null);
+          setDropIndicatorTop(null);
+          return;
         }
         setDropTargetIndex(targetIdx);
         setDropIndicatorTop(lineTop);
@@ -979,6 +1676,122 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
         className="hidden"
       />
 
+      {/* In-Page Find & Replace Floating Bar (Cmd/Ctrl+F) */}
+      {findOpen && (
+        <div
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              closeFindBar();
+            }
+          }}
+          className="fixed right-5 top-14 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-lg border border-[var(--border)] bg-[var(--popover-bg)] p-2 shadow-lg notion-popover"
+        >
+          <div className="flex items-center gap-1.5">
+            <Search className="h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)]" />
+            <input
+              ref={findInputRef}
+              type="text"
+              value={findQuery}
+              onChange={(e) => {
+                const next = e.target.value;
+                setFindQuery(next);
+                syncFindHighlight(next, 0, true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  e.preventDefault();
+                  stepFindMatch(e.shiftKey ? -1 : 1);
+                }
+              }}
+              placeholder="Find in page..."
+              className="min-w-0 flex-1 bg-transparent text-xs text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none"
+            />
+            <span className="shrink-0 tabular-nums text-[11px] text-[var(--muted-foreground)]">
+              {findStats.count === 0 ? '0 / 0' : `${findStats.active + 1} / ${findStats.count}`}
+            </span>
+            <button
+              type="button"
+              onClick={() => stepFindMatch(-1)}
+              disabled={findStats.count === 0}
+              aria-label="Previous match"
+              className="rounded p-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)] disabled:opacity-35"
+            >
+              <ArrowUp className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => stepFindMatch(1)}
+              disabled={findStats.count === 0}
+              aria-label="Next match"
+              className="rounded p-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)] disabled:opacity-35"
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() => setShowReplace((v) => !v)}
+                aria-label="Toggle find and replace"
+                title="Replace"
+                className={`rounded p-1 transition-colors ${
+                  showReplace
+                    ? 'bg-[var(--surface-hover)] text-[var(--foreground)]'
+                    : 'text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]'
+                }`}
+              >
+                <Replace className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={closeFindBar}
+              aria-label="Close find bar"
+              className="rounded p-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {showReplace && !readOnly && (
+            <div className="mt-2 flex items-center gap-1.5 border-t border-[var(--border)] pt-2">
+              <input
+                type="text"
+                value={replaceQuery}
+                onChange={(e) => setReplaceQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    e.preventDefault();
+                    handleReplaceCurrent();
+                  }
+                }}
+                placeholder="Replace with..."
+                className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-xs text-[var(--foreground)] focus:border-[var(--accent)] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleReplaceCurrent}
+                disabled={findStats.count === 0}
+                className="rounded border border-[var(--border)] px-2 py-1 text-[11px] font-medium text-[var(--foreground)] hover:bg-[var(--surface-hover)] disabled:opacity-40"
+              >
+                Replace
+              </button>
+              <button
+                type="button"
+                onClick={handleReplaceAll}
+                disabled={findStats.count === 0}
+                className="rounded bg-[var(--accent)] px-2 py-1 text-[11px] font-medium text-white disabled:opacity-40"
+              >
+                All
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Horizontal 3px Notion Drop Indicator Line */}
       {draggingIndex !== null && dropIndicatorTop !== null && !dropColumnTarget && (
         <div
@@ -999,14 +1812,14 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       {!readOnly && hoveredBlock && (
         <div
           style={{ top: Math.max(0, hoveredBlock.top + 2) }}
-          className="absolute -left-11 z-20 hidden sm:flex items-center gap-0.5 transition-opacity duration-150"
+          className="absolute -left-2 sm:-left-11 z-20 flex items-center gap-0.5 transition-opacity duration-150"
         >
           <button
             type="button"
             title="Click to add block below"
             aria-label="Add block below"
             onClick={handleInsertBlockBelow}
-            className="flex h-6 w-5 items-center justify-center rounded text-[var(--muted-foreground)]/70 hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+            className="hidden sm:flex h-6 w-5 items-center justify-center rounded text-[var(--muted-foreground)]/70 hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
           >
             <Plus className="h-3.5 w-3.5" />
           </button>
@@ -1037,12 +1850,25 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
           {blockMenuOpen && (
             <>
               <div className="fixed inset-0 z-30" onClick={() => setBlockMenuOpen(false)} />
-              <div className="absolute left-0 top-7 z-40 w-52 rounded-lg border border-[var(--border)] bg-[var(--popover-bg)] p-1.5 notion-popover text-xs">
+              <div
+                role="menu"
+                aria-label="Block actions"
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setBlockMenuOpen(false);
+                  }
+                }}
+                className={`absolute left-0 z-40 max-h-[75vh] w-56 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--popover-bg)] p-1.5 notion-popover text-xs ${
+                  blockMenuFlipUp ? 'bottom-7' : 'top-7'
+                }`}
+              >
               <div className="px-2 py-1 text-[11px] font-medium text-[var(--muted-foreground)]">
                 Block Actions
               </div>
               <button
                 type="button"
+                role="menuitem"
                 onClick={handleDuplicateHoveredBlock}
                 className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[var(--foreground)] hover:bg-[var(--surface-hover)]"
               >
@@ -1051,6 +1877,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
               </button>
               <button
                 type="button"
+                role="menuitem"
                 disabled={hoveredBlock.index === 0}
                 onClick={() => {
                   reorderTopLevelBlock(hoveredBlock.index, hoveredBlock.index - 1);
@@ -1063,17 +1890,20 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
               </button>
               <button
                 type="button"
+                role="menuitem"
+                disabled={!editor || hoveredBlock.index >= editor.state.doc.childCount - 1}
                 onClick={() => {
                   reorderTopLevelBlock(hoveredBlock.index, hoveredBlock.index + 2);
                   setBlockMenuOpen(false);
                 }}
-                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[var(--foreground)] hover:bg-[var(--surface-hover)]"
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[var(--foreground)] hover:bg-[var(--surface-hover)] disabled:opacity-40"
               >
                 <ArrowDown className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
                 <span>Move down</span>
               </button>
               <button
                 type="button"
+                role="menuitem"
                 onClick={handleDeleteHoveredBlock}
                 className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[#D44C47] hover:bg-[#FDEBEC] dark:hover:bg-[#3A2222]"
               >
@@ -1081,31 +1911,65 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
                 <span>Delete block</span>
               </button>
 
-              <div className="my-1 border-t border-[var(--border)]" />
-              <div className="px-2 py-1 text-[11px] font-medium text-[var(--muted-foreground)]">
-                Turn into
-              </div>
-              {(
-                [
-                  ['paragraph', 'Text', <Type key="t" className="h-3.5 w-3.5" />],
-                  ['h1', 'Heading 1', <Heading1 key="h1" className="h-3.5 w-3.5" />],
-                  ['h2', 'Heading 2', <Heading2 key="h2" className="h-3.5 w-3.5" />],
-                  ['h3', 'Heading 3', <Heading3 key="h3" className="h-3.5 w-3.5" />],
-                  ['todo', 'To-do list', <CheckSquare key="td" className="h-3.5 w-3.5" />],
-                  ['bullet', 'Bulleted list', <List key="bl" className="h-3.5 w-3.5" />],
-                  ['quote', 'Quote', <Quote key="qt" className="h-3.5 w-3.5" />],
-                ] as const
-              ).map(([key, label, icon]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => handleTurnHoveredBlockInto(key)}
-                  className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[var(--foreground)] hover:bg-[var(--surface-hover)]"
-                >
-                  <span className="text-[var(--muted-foreground)]">{icon}</span>
-                  <span>{label}</span>
-                </button>
-              ))}
+              {supportsBlockColor && (
+                <>
+                  <div className="my-1 border-t border-[var(--border)]" />
+                  <div className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-[var(--muted-foreground)]">
+                    <Palette className="h-3 w-3" />
+                    <span>Color</span>
+                  </div>
+                  <div className="mb-1 flex flex-wrap gap-1 px-2 py-1">
+                    {NOTION_COLOR_ORDER.map((c) => (
+                      <button
+                        key={`blk-${c}`}
+                        type="button"
+                        role="menuitem"
+                        title={NOTION_COLORS[c].label}
+                        aria-label={`Set block color ${NOTION_COLORS[c].label}`}
+                        onClick={() => handleSetHoveredBlockColor(c)}
+                        className={`h-4 w-4 rounded-full border border-black/15 dark:border-white/20 ${NOTION_COLORS[c].dotClass} ${
+                          activeHoveredColor === c ? 'ring-2 ring-[var(--accent)] ring-offset-1' : ''
+                        }`}
+                      />
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {canTurnHoveredInto && (
+                <>
+                  <div className="my-1 border-t border-[var(--border)]" />
+                  <div className="px-2 py-1 text-[11px] font-medium text-[var(--muted-foreground)]">
+                    Turn into
+                  </div>
+                  {(
+                    [
+                      ['paragraph', 'Text', <Type key="t" className="h-3.5 w-3.5" />],
+                      ['h1', 'Heading 1', <Heading1 key="h1" className="h-3.5 w-3.5" />],
+                      ['h2', 'Heading 2', <Heading2 key="h2" className="h-3.5 w-3.5" />],
+                      ['h3', 'Heading 3', <Heading3 key="h3" className="h-3.5 w-3.5" />],
+                      ['todo', 'To-do list', <CheckSquare key="td" className="h-3.5 w-3.5" />],
+                      ['bullet', 'Bulleted list', <List key="bl" className="h-3.5 w-3.5" />],
+                      ['ordered', 'Numbered list', <ListOrdered key="ol" className="h-3.5 w-3.5" />],
+                      ['toggle', 'Toggle list', <ChevronRight key="tg" className="h-3.5 w-3.5" />],
+                      ['callout', 'Callout', <Lightbulb key="co" className="h-3.5 w-3.5" />],
+                      ['quote', 'Quote', <Quote key="qt" className="h-3.5 w-3.5" />],
+                      ['code', 'Code', <Code key="cd" className="h-3.5 w-3.5" />],
+                    ] as const
+                  ).map(([key, label, icon]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleTurnHoveredBlockInto(key)}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[var(--foreground)] hover:bg-[var(--surface-hover)]"
+                    >
+                      <span className="text-[var(--muted-foreground)]">{icon}</span>
+                      <span>{label}</span>
+                    </button>
+                  ))}
+                </>
+              )}
               </div>
             </>
           )}
@@ -1115,13 +1979,13 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
       {/* Floating Selection Formatting Bubble Toolbar */}
       {editor && !readOnly && bubbleState.open && (
         <div
-          style={{ top: bubbleState.pos.top, left: bubbleState.pos.left }}
+          style={bubbleState.pos}
           onMouseDown={(e) => {
             if ((e.target as HTMLElement).tagName !== 'INPUT') {
               e.preventDefault();
             }
           }}
-          className="absolute z-30 -translate-x-1/2 flex items-center gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--popover-bg)] px-1.5 py-1 notion-popover"
+          className="absolute z-30 -translate-x-1/2 flex max-w-[calc(100vw-1rem)] flex-wrap items-center gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--popover-bg)] px-1.5 py-1 notion-popover"
         >
           {/* Turn Into dropdown */}
           <div className="relative">
@@ -1135,7 +1999,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
               }
               className="flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-[var(--foreground)] hover:bg-[var(--surface-hover)] whitespace-nowrap"
             >
-              <span>Text</span>
+              <span>{getActiveBlockLabel(editor)}</span>
               <ChevronDown className="h-3 w-3 text-[var(--muted-foreground)]" />
             </button>
             {bubbleState.subMenu === 'turnInto' && (
@@ -1147,7 +2011,26 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
                   { label: 'Heading 3', run: () => editor.chain().focus().toggleHeading({ level: 3 }).run() },
                   { label: 'To-do list', run: () => editor.chain().focus().toggleTaskList().run() },
                   { label: 'Bulleted list', run: () => editor.chain().focus().toggleBulletList().run() },
+                  { label: 'Numbered list', run: () => editor.chain().focus().toggleOrderedList().run() },
+                  {
+                    label: 'Toggle list',
+                    run: () => {
+                      const { from, to } = editor.state.selection;
+                      const selectedText = editor.state.doc.textBetween(from, to, ' ').trim();
+                      editor
+                        .chain()
+                        .focus()
+                        .insertContent({
+                          type: 'toggle',
+                          attrs: { summary: selectedText || 'Toggle heading', open: true },
+                          content: [{ type: 'paragraph' }],
+                        })
+                        .run();
+                    },
+                  },
+                  { label: 'Callout', run: () => editor.chain().focus().wrapIn('callout').run() },
                   { label: 'Quote', run: () => editor.chain().focus().toggleBlockquote().run() },
+                  { label: 'Code', run: () => editor.chain().focus().setNode('codeBlock', { language: '' }).run() },
                 ].map((opt) => (
                   <button
                     key={opt.label}
@@ -1217,6 +2100,15 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
           >
             <Code className="h-3.5 w-3.5" />
           </button>
+          <button
+            type="button"
+            aria-label="Clear formatting"
+            title="Clear formatting"
+            onClick={() => editor.chain().focus().unsetAllMarks().run()}
+            className="rounded p-1.5 text-[var(--foreground)] hover:bg-[var(--surface-hover)]"
+          >
+            <Eraser className="h-3.5 w-3.5" />
+          </button>
 
           <div className="mx-0.5 h-4 w-px bg-[var(--border)]" />
 
@@ -1242,15 +2134,29 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
               <div className="absolute right-0 top-8 z-40 flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--popover-bg)] p-2 notion-popover">
                 <input
                   type="url"
+                  autoFocus
                   value={linkDraft}
                   onChange={(e) => setLinkDraft(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
+                    if (e.key === 'Escape') {
                       e.preventDefault();
-                      if (linkDraft.trim()) {
-                        editor.chain().focus().setLink({ href: linkDraft.trim() }).run();
-                      } else {
+                      e.stopPropagation();
+                      setBubbleState((s) => ({ ...s, subMenu: 'none' }));
+                      editor.commands.focus();
+                      return;
+                    }
+                    if (e.key === 'Enter') {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      e.preventDefault();
+                      if (!linkDraft.trim()) {
                         editor.chain().focus().unsetLink().run();
+                      } else {
+                        const safe = normalizeSafeLinkHref(linkDraft);
+                        if (safe) {
+                          editor.chain().focus().setLink({ href: safe }).run();
+                        } else {
+                          showToast('Unsupported link URL scheme');
+                        }
                       }
                       setBubbleState((s) => ({ ...s, subMenu: 'none' }));
                     }
@@ -1261,10 +2167,15 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (linkDraft.trim()) {
-                      editor.chain().focus().setLink({ href: linkDraft.trim() }).run();
-                    } else {
+                    if (!linkDraft.trim()) {
                       editor.chain().focus().unsetLink().run();
+                    } else {
+                      const safe = normalizeSafeLinkHref(linkDraft);
+                      if (safe) {
+                        editor.chain().focus().setLink({ href: safe }).run();
+                      } else {
+                        showToast('Unsupported link URL scheme');
+                      }
                     }
                     setBubbleState((s) => ({ ...s, subMenu: 'none' }));
                   }}
@@ -1276,7 +2187,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
             )}
           </div>
 
-          {/* Text & Highlight Color Palette */}
+          {/* Text & Highlight Color Palette (Theme-Adaptive CSS Variables) */}
           <div className="relative">
             <button
               type="button"
@@ -1299,9 +2210,9 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
                 </div>
                 <div className="mb-2.5 grid grid-cols-5 gap-1">
                   {NOTION_COLOR_ORDER.map((c: NotionColor) => {
-                    const hex = resolvedDark
-                      ? NOTION_COLORS[c].textHexDark
-                      : NOTION_COLORS[c].textHexLight;
+                    const colorVar = NOTION_COLORS[c].textCssVar;
+                    const currentColor = editor.getAttributes('textStyle').color as string | undefined;
+                    const isSelected = c === 'default' ? !currentColor : currentColor === colorVar;
                     return (
                       <button
                         key={`tx-${c}`}
@@ -1311,12 +2222,14 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
                           if (c === 'default') {
                             editor.chain().focus().unsetColor().run();
                           } else {
-                            editor.chain().focus().setColor(hex).run();
+                            editor.chain().focus().setColor(colorVar).run();
                           }
                           setBubbleState((s) => ({ ...s, subMenu: 'none' }));
                         }}
-                        className="flex h-7 items-center justify-center rounded border border-[var(--border)] font-semibold hover:bg-[var(--surface-hover)]"
-                        style={{ color: hex }}
+                        className={`flex h-7 items-center justify-center rounded border font-semibold hover:bg-[var(--surface-hover)] ${
+                          isSelected ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]' : 'border-[var(--border)]'
+                        }`}
+                        style={{ color: colorVar }}
                       >
                         A
                       </button>
@@ -1328,9 +2241,9 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
                 </div>
                 <div className="grid grid-cols-5 gap-1">
                   {NOTION_COLOR_ORDER.map((c: NotionColor) => {
-                    const bg = resolvedDark
-                      ? NOTION_COLORS[c].bgHexDark
-                      : NOTION_COLORS[c].bgHexLight;
+                    const bgVar = NOTION_COLORS[c].bgCssVar;
+                    const currentBg = editor.getAttributes('highlight').color as string | undefined;
+                    const isSelected = c === 'default' ? !currentBg : currentBg === bgVar;
                     return (
                       <button
                         key={`bg-${c}`}
@@ -1340,12 +2253,14 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
                           if (c === 'default') {
                             editor.chain().focus().unsetHighlight().run();
                           } else {
-                            editor.chain().focus().setHighlight({ color: bg }).run();
+                            editor.chain().focus().setHighlight({ color: bgVar }).run();
                           }
                           setBubbleState((s) => ({ ...s, subMenu: 'none' }));
                         }}
-                        className="flex h-7 items-center justify-center rounded border border-[var(--border)] text-[var(--foreground)] hover:opacity-85"
-                        style={{ backgroundColor: bg }}
+                        className={`flex h-7 items-center justify-center rounded border text-[var(--foreground)] hover:opacity-85 ${
+                          isSelected ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]' : 'border-[var(--border)]'
+                        }`}
+                        style={{ backgroundColor: bgVar }}
                       >
                         A
                       </button>
@@ -1363,47 +2278,60 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
         <div
           role="listbox"
           aria-label="Insert block"
-          style={{ top: slashState.pos.top, left: slashState.pos.left }}
+          onMouseDown={(e) => e.preventDefault()}
+          style={slashState.pos}
           className="absolute z-40 w-72 max-h-80 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--popover-bg)] p-1.5 notion-popover"
         >
-          <div className="px-2 py-1 text-[11px] font-medium text-[var(--muted-foreground)]">
-            Basic blocks
-          </div>
           {filteredSlashCommands.length === 0 ? (
             <div className="px-2.5 py-3 text-xs text-[var(--muted-foreground)]">
               No matching block types
             </div>
           ) : (
-            filteredSlashCommands.map((cmd, idx) => (
-              <button
-                key={cmd.id}
-                type="button"
-                role="option"
-                aria-selected={idx === slashState.activeIdx}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  executeSlashCommand(cmd);
-                }}
-                onMouseEnter={() => setSlashState((s) => ({ ...s, activeIdx: idx }))}
-                className={`flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors ${
-                  idx === slashState.activeIdx
-                    ? 'bg-[var(--surface-hover)]'
-                    : 'hover:bg-[var(--surface-hover)]'
-                }`}
-              >
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">
-                  {cmd.icon}
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-[var(--foreground)] leading-tight">
-                    {cmd.label}
-                  </div>
-                  <div className="truncate text-[11.5px] text-[var(--muted-foreground)]">
-                    {cmd.description}
-                  </div>
-                </div>
-              </button>
-            ))
+            filteredSlashCommands.map((cmd, idx) => {
+              const showHeader =
+                idx === 0 || filteredSlashCommands[idx - 1].category !== cmd.category;
+              return (
+                <React.Fragment key={cmd.id}>
+                  {showHeader && (
+                    <div
+                      className={`px-2 py-1 text-[11px] font-medium text-[var(--muted-foreground)] ${
+                        idx > 0 ? 'mt-1.5 border-t border-[var(--border)]/60 pt-1.5' : ''
+                      }`}
+                    >
+                      {cmd.category}
+                    </div>
+                  )}
+                  <button
+                    ref={idx === slashState.activeIdx ? activeSlashOptionRef : undefined}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === slashState.activeIdx}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      executeSlashCommand(cmd);
+                    }}
+                    onMouseEnter={() => setSlashState((s) => ({ ...s, activeIdx: idx }))}
+                    className={`flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors ${
+                      idx === slashState.activeIdx
+                        ? 'bg-[var(--surface-hover)]'
+                        : 'hover:bg-[var(--surface-hover)]'
+                    }`}
+                  >
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">
+                      {cmd.icon}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-medium text-[var(--foreground)] leading-tight">
+                        {cmd.label}
+                      </div>
+                      <div className="truncate text-[11.5px] text-[var(--muted-foreground)]">
+                        {cmd.description}
+                      </div>
+                    </div>
+                  </button>
+                </React.Fragment>
+              );
+            })
           )}
         </div>
       )}
@@ -1413,7 +2341,8 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
         <div
           role="listbox"
           aria-label="Link to page"
-          style={{ top: wikiState.pos.top, left: wikiState.pos.left }}
+          onMouseDown={(e) => e.preventDefault()}
+          style={wikiState.pos}
           className="absolute z-40 w-72 max-h-72 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--popover-bg)] p-1.5 notion-popover"
         >
           <div className="px-2 py-1 text-[11px] font-medium text-[var(--muted-foreground)]">
@@ -1421,6 +2350,7 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
           </div>
           {filteredWikiPages.map((p, idx) => (
             <button
+              ref={idx === wikiState.activeIdx ? activeWikiOptionRef : undefined}
               key={p.id}
               type="button"
               role="option"
@@ -1435,7 +2365,12 @@ export const NotionEditor: React.FC<NotionEditorProps> = ({
               }`}
             >
               <span className="shrink-0">
-                {p.icon || <FileText className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />}
+                <PageIcon
+                  icon={p.icon}
+                  kind={p.kind}
+                  className="h-4 w-4 text-sm"
+                  fallbackIcon={<FileText className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />}
+                />
               </span>
               <span className="truncate text-[var(--foreground)]">{p.title || 'Untitled'}</span>
             </button>

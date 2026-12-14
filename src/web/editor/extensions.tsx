@@ -1,12 +1,36 @@
-import React, { useState } from 'react';
-import { Extension, mergeAttributes, Node } from '@tiptap/core';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Extension,
+  mergeAttributes,
+  Node,
+  textblockTypeInputRule,
+  wrappingInputRule,
+} from '@tiptap/core';
 import { Image } from '@tiptap/extension-image';
+import { Fragment, type Node as ProseMirrorNode } from '@tiptap/pm/model';
+import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { NodeViewContent, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react';
-import { Check, ChevronRight, Copy, FileText } from 'lucide-react';
+import {
+  Bookmark,
+  Check,
+  ChevronRight,
+  Columns2,
+  Copy,
+  ExternalLink,
+  FileText,
+  ListTree,
+  Pencil,
+  Plus,
+  Table,
+  Trash2,
+  Ungroup,
+} from 'lucide-react';
 import type { NotionColor } from '../types';
-import { CURATED_EMOJIS, NOTION_COLOR_ORDER, NOTION_COLORS } from '../core/palette';
+import { NOTION_COLOR_ORDER, NOTION_COLORS } from '../core/palette';
 import { useWorkspace } from '../store/WorkspaceContext';
 import { AssetImage } from '../components/common/AssetImage';
+import { EmojiPicker, PageIcon } from '../components/common/EmojiPicker';
 import { useEditorBridge } from './EditorBridgeContext';
 
 // ---------------------------------------------------------------------------
@@ -18,6 +42,18 @@ const CalloutNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, edit
   const [showPicker, setShowPicker] = useState(false);
   const style = NOTION_COLORS[color] ?? NOTION_COLORS.gray;
   const isEditable = editor.isEditable;
+
+  useEffect(() => {
+    if (!showPicker) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setShowPicker(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [showPicker]);
 
   return (
     <NodeViewWrapper className="my-2">
@@ -32,7 +68,7 @@ const CalloutNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, edit
             aria-label="Change callout icon or tint"
             className="flex h-7 w-7 items-center justify-center rounded text-lg hover:bg-black/5 dark:hover:bg-white/10 disabled:cursor-default"
           >
-            {icon}
+            <PageIcon icon={icon} className="h-5 w-5 text-base" />
           </button>
 
           {showPicker && isEditable && (
@@ -44,45 +80,40 @@ const CalloutNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, edit
                   setShowPicker(false);
                 }}
               />
-              <div className="absolute left-0 top-8 z-30 w-60 rounded-lg border border-[var(--border)] bg-[var(--popover-bg)] p-2.5 notion-popover">
-                <div className="mb-1.5 text-[11px] font-medium text-[var(--muted-foreground)]">
-                  Icon
+              <div className="absolute left-0 top-8 z-30 flex flex-col gap-1.5">
+                <div className="w-[272px] rounded-xl border border-[var(--border)] bg-[var(--popover-bg)] px-2.5 py-2 notion-popover">
+                  <div className="mb-1.5 text-[11px] font-medium text-[var(--muted-foreground)]">
+                    Background
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {NOTION_COLOR_ORDER.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        title={NOTION_COLORS[c].label}
+                        aria-label={`Set callout color ${NOTION_COLORS[c].label}`}
+                        onClick={() => {
+                          updateAttributes({ color: c });
+                          setShowPicker(false);
+                        }}
+                        className={`h-5 w-5 rounded-full border border-black/15 dark:border-white/20 ${NOTION_COLORS[c].dotClass} ${
+                          c === color
+                            ? 'ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--popover-bg)]'
+                            : ''
+                        }`}
+                      />
+                    ))}
+                  </div>
                 </div>
-                <div className="mb-2.5 grid grid-cols-8 gap-0.5">
-                  {CURATED_EMOJIS.slice(0, 16).map((em) => (
-                    <button
-                      key={em}
-                      type="button"
-                      onClick={() => {
-                        updateAttributes({ icon: em });
-                        setShowPicker(false);
-                      }}
-                      className="flex h-6 w-6 items-center justify-center rounded text-sm hover:bg-[var(--surface-hover)]"
-                    >
-                      {em}
-                    </button>
-                  ))}
-                </div>
-                <div className="mb-1.5 text-[11px] font-medium text-[var(--muted-foreground)]">
-                  Background
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {NOTION_COLOR_ORDER.map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      title={NOTION_COLORS[c].label}
-                      aria-label={`Set callout color ${NOTION_COLORS[c].label}`}
-                      onClick={() => {
-                        updateAttributes({ color: c });
-                        setShowPicker(false);
-                      }}
-                      className={`h-5 w-5 rounded-full border border-black/15 dark:border-white/20 ${NOTION_COLORS[c].dotClass} ${
-                        c === color ? 'ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--popover-bg)]' : ''
-                      }`}
-                    />
-                  ))}
-                </div>
+                <EmojiPicker
+                  allowCustomUpload
+                  title="Callout icon"
+                  onSelect={(em) => {
+                    updateAttributes({ icon: em });
+                    setShowPicker(false);
+                  }}
+                  onClose={() => setShowPicker(false)}
+                />
               </div>
             </>
           )}
@@ -125,10 +156,25 @@ export const CalloutExtension = Node.create({
 // ---------------------------------------------------------------------------
 // 2. Notion Collapsible Toggle Block
 // ---------------------------------------------------------------------------
-const ToggleNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, editor }) => {
+const ToggleNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, editor, getPos }) => {
   const open = Boolean(node.attrs.open);
   const summary = (node.attrs.summary as string) ?? '';
   const isEditable = editor.isEditable;
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const sync = () => {
+      el.style.height = 'auto';
+      el.style.height = `${el.scrollHeight}px`;
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [summary]);
 
   return (
     <NodeViewWrapper className="my-1.5">
@@ -147,21 +193,32 @@ const ToggleNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, edito
         </button>
 
         <div className="min-w-0 flex-1">
-          <input
-            type="text"
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            aria-label="Toggle heading"
             value={summary}
             disabled={!isEditable}
             placeholder="Toggle heading..."
-            onChange={(e) => updateAttributes({ summary: e.target.value })}
+            onChange={(e) => updateAttributes({ summary: e.target.value.replace(/\r?\n/g, ' ') })}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' || e.key === 'ArrowDown') {
+                if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) return;
                 e.preventDefault();
                 updateAttributes({ open: true });
+                const pos = typeof getPos === 'function' ? getPos() : undefined;
+                if (typeof pos === 'number') {
+                  window.requestAnimationFrame(() => {
+                    const target = Math.min(pos + 2, editor.state.doc.content.size);
+                    editor.chain().focus().setTextSelection(target).run();
+                  });
+                }
               }
             }}
-            className="w-full bg-transparent py-0.5 font-medium text-[var(--foreground)] placeholder:text-[var(--muted-foreground)]/60 focus:outline-none"
+            className="w-full resize-none overflow-hidden bg-transparent py-0.5 font-medium leading-snug text-[var(--foreground)] placeholder:text-[var(--muted-foreground)]/60 focus:outline-none"
           />
           <div
+            aria-hidden={!open}
             className={`mt-1 pl-2 border-l border-[var(--border)] ${
               open ? 'block' : 'hidden'
             }`}
@@ -195,6 +252,16 @@ export const ToggleExtension = Node.create({
     return ['details', mergeAttributes(HTMLAttributes, { 'data-type': 'toggle' }), 0];
   },
 
+  addInputRules() {
+    return [
+      wrappingInputRule({
+        find: /^>>\s$/,
+        type: this.type,
+        getAttributes: () => ({ summary: '', open: true }),
+      }),
+    ];
+  },
+
   addNodeView() {
     return ReactNodeViewRenderer(ToggleNodeView);
   },
@@ -214,10 +281,34 @@ const CODE_LANGUAGES = [
   { value: 'json', label: 'JSON' },
   { value: 'html', label: 'HTML' },
   { value: 'css', label: 'CSS' },
+  { value: 'yaml', label: 'YAML' },
 ];
 
+const LANG_ALIASES: Record<string, string> = {
+  text: '',
+  plaintext: '',
+  txt: '',
+  ts: 'typescript',
+  tsx: 'typescript',
+  js: 'javascript',
+  jsx: 'javascript',
+  py: 'python',
+  sh: 'bash',
+  shell: 'bash',
+  zsh: 'bash',
+  'c++': 'cpp',
+  c: 'cpp',
+  yml: 'yaml',
+};
+
+function normalizeCodeLanguage(raw: unknown): string {
+  const lower = String(raw ?? '').trim().toLowerCase();
+  if (lower in LANG_ALIASES) return LANG_ALIASES[lower];
+  return CODE_LANGUAGES.some((l) => l.value === lower) ? lower : '';
+}
+
 const CodeBlockNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, editor }) => {
-  const language = (node.attrs.language as string) || '';
+  const language = normalizeCodeLanguage(node.attrs.language);
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -267,6 +358,82 @@ const CodeBlockNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, ed
   );
 };
 
+const CODE_KW_GENERAL = new Set([
+  'abstract', 'as', 'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue',
+  'debugger', 'default', 'def', 'delete', 'do', 'elif', 'else', 'enum', 'export', 'extends',
+  'false', 'finally', 'for', 'from', 'fn', 'func', 'function', 'if', 'implements', 'import',
+  'in', 'interface', 'is', 'lambda', 'let', 'match', 'new', 'None', 'null', 'or', 'pass',
+  'private', 'protected', 'public', 'raise', 'readonly', 'return', 'self', 'static', 'struct',
+  'super', 'switch', 'this', 'throw', 'true', 'True', 'False', 'try', 'type', 'typeof',
+  'undefined', 'using', 'var', 'void', 'while', 'with', 'yield', 'auto', 'namespace', 'template',
+  'typename', 'virtual', 'override', 'final', 'constexpr', 'include', 'define', 'local', 'fi', 'then', 'done',
+]);
+
+const CODE_KW_SQL = new Set([
+  'select', 'from', 'where', 'insert', 'into', 'values', 'update', 'set', 'delete', 'create',
+  'table', 'index', 'alter', 'drop', 'join', 'inner', 'left', 'right', 'on', 'group', 'by',
+  'order', 'asc', 'desc', 'limit', 'offset', 'as', 'and', 'or', 'not', 'null', 'distinct',
+  'having', 'union', 'all', 'primary', 'key', 'references', 'begin', 'commit',
+]);
+
+const CODE_TOKEN_REGEX_SQL =
+  /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*|--[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+const CODE_TOKEN_REGEX_DEFAULT =
+  /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+function buildCodeHighlightDecorations(doc: ProseMirrorNode): DecorationSet {
+  const decorations: Decoration[] = [];
+
+  doc.descendants((node, pos) => {
+    if (node.type.name !== 'codeBlock') return true;
+    const text = node.textContent;
+    if (!text) return false;
+    const lang = normalizeCodeLanguage(node.attrs.language);
+    const basePos = pos + 1;
+    const isSql = lang === 'sql';
+    const isHashComment = lang === 'python' || lang === 'bash' || lang === '' || lang === 'yaml';
+    const regex = isSql ? CODE_TOKEN_REGEX_SQL : CODE_TOKEN_REGEX_DEFAULT;
+
+    regex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(text)) !== null) {
+      const token = match[0];
+      const start = basePos + match.index;
+      const end = start + token.length;
+      let cls = '';
+
+      if (token.startsWith('//') || token.startsWith('/*') || token.startsWith('<!--')) {
+        cls = 'notion-tok-comment';
+      } else if (token.startsWith('#') && isHashComment) {
+        cls = 'notion-tok-comment';
+      } else if (token.startsWith('--') && isSql) {
+        cls = 'notion-tok-comment';
+      } else if (token.startsWith('"') || token.startsWith("'") || token.startsWith('`')) {
+        cls = 'notion-tok-string';
+      } else if (/^\d/.test(token)) {
+        cls = 'notion-tok-number';
+      } else {
+        const isKeyword = isSql ? CODE_KW_SQL.has(token.toLowerCase()) : CODE_KW_GENERAL.has(token);
+        if (isKeyword) {
+          cls = 'notion-tok-keyword';
+        } else if (/^[A-Z][A-Za-z0-9_]+$/.test(token) && token.length > 1) {
+          cls = 'notion-tok-type';
+        }
+      }
+
+      if (cls) {
+        decorations.push(Decoration.inline(start, end, { class: cls }));
+      }
+    }
+    return false;
+  });
+
+  return DecorationSet.create(doc, decorations);
+}
+
+const codeHighlightKey = new PluginKey<DecorationSet>('folioCodeHighlight');
+
 export const NotionCodeBlockExtension = Node.create({
   name: 'codeBlock',
   group: 'block',
@@ -289,6 +456,76 @@ export const NotionCodeBlockExtension = Node.create({
     return ['pre', mergeAttributes(HTMLAttributes), ['code', 0]];
   },
 
+  addInputRules() {
+    return [
+      textblockTypeInputRule({
+        find: /^```([a-zA-Z0-9+-]*)\s$/,
+        type: this.type,
+        getAttributes: (match) => ({ language: match[1] || '' }),
+      }),
+    ];
+  },
+
+  addProseMirrorPlugins() {
+    return [
+      new Plugin<DecorationSet>({
+        key: codeHighlightKey,
+        state: {
+          init: (_cfg, state) => buildCodeHighlightDecorations(state.doc),
+          apply: (tr, oldSet, _oldState, newState) => {
+            if (tr.docChanged) return buildCodeHighlightDecorations(newState.doc);
+            return oldSet;
+          },
+        },
+        props: {
+          decorations: (state) => codeHighlightKey.getState(state),
+        },
+      }),
+    ];
+  },
+
+  addKeyboardShortcuts() {
+    return {
+      'Mod-Alt-c': () => this.editor.commands.toggleNode(this.name, 'paragraph'),
+      Tab: () => {
+        const { state, view } = this.editor;
+        const { selection } = state;
+        if (!this.editor.isActive(this.name)) return false;
+        if (selection.empty) {
+          return this.editor.commands.insertContent('  ');
+        }
+        const selected = state.doc.textBetween(selection.from, selection.to, '\n');
+        const indented = selected
+          .split('\n')
+          .map((line) => `  ${line}`)
+          .join('\n');
+        view.dispatch(state.tr.insertText(indented, selection.from, selection.to));
+        return true;
+      },
+      'Mod-a': () => {
+        const { state } = this.editor;
+        const { $from } = state.selection;
+        if ($from.parent.type.name !== this.name) return false;
+        const start = $from.start();
+        const end = $from.end();
+        const tr = state.tr.setSelection(TextSelection.create(state.doc, start, end));
+        this.editor.view.dispatch(tr);
+        return true;
+      },
+      'Shift-Enter': () => {
+        const { state } = this.editor;
+        const { $from } = state.selection;
+        if ($from.parent.type.name !== this.name) return false;
+        const afterPos = $from.after();
+        return this.editor
+          .chain()
+          .insertContentAt(afterPos, { type: 'paragraph' })
+          .setTextSelection(afterPos + 1)
+          .run();
+      },
+    };
+  },
+
   addNodeView() {
     return ReactNodeViewRenderer(CodeBlockNodeView);
   },
@@ -303,8 +540,9 @@ const WikilinkNodeView: React.FC<NodeViewProps> = ({ node }) => {
   const fallbackTitle = (node.attrs.title as string) || 'Untitled';
   const fallbackIcon = (node.attrs.icon as string) || '';
 
+  const byId = pageId ? workspace.pages[pageId] : undefined;
   const linked =
-    (pageId && workspace.pages[pageId]) ||
+    (byId && byId.trashedAt === null ? byId : undefined) ||
     Object.values(workspace.pages).find(
       (p) => p.trashedAt === null && p.title.toLowerCase() === fallbackTitle.toLowerCase()
     );
@@ -324,11 +562,13 @@ const WikilinkNodeView: React.FC<NodeViewProps> = ({ node }) => {
         }}
         className="inline-flex items-center gap-1 rounded px-1 py-0.5 align-baseline text-[var(--foreground)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
       >
-        {icon ? (
-          <span className="text-[0.92em] leading-none">{icon}</span>
-        ) : (
-          <FileText className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
-        )}
+        <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[0.92em] leading-none">
+          <PageIcon
+            icon={icon}
+            className="h-3.5 w-3.5 text-[0.92em] leading-none"
+            fallbackIcon={<FileText className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />}
+          />
+        </span>
         <span className="font-medium underline decoration-[var(--border-strong)] underline-offset-2">
           {label}
         </span>
@@ -423,11 +663,220 @@ export const ColumnExtension = Node.create({
   },
 });
 
+function normalizeColumnWidths(count: number, raw: unknown): number[] {
+  if (count <= 0) return [];
+  if (Array.isArray(raw) && raw.length === count && raw.every((n) => typeof n === 'number' && n > 0)) {
+    const total = raw.reduce((sum, n) => sum + n, 0);
+    return raw.map((n) => (n / total) * 100);
+  }
+  const equal = 100 / count;
+  return Array.from({ length: count }, () => equal);
+}
+
+const ColumnListNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, editor, getPos }) => {
+  const colCount = node.childCount;
+  const editable = editor.isEditable;
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const [dragWidths, setDragWidths] = useState<number[] | null>(null);
+
+  const normalized = useMemo(
+    () => normalizeColumnWidths(colCount, node.attrs.widths),
+    [colCount, node.attrs.widths]
+  );
+  const activeWidths = dragWidths ?? normalized;
+  const colTemplate = activeWidths.map((w) => `${w.toFixed(2)}fr`).join(' ');
+  const hasCustomWidths = Array.isArray(node.attrs.widths) && node.attrs.widths.length === colCount;
+
+  const handleAddColumn = () => {
+    if (!editable || colCount >= 4) return;
+    const pos = typeof getPos === 'function' ? getPos() : undefined;
+    if (typeof pos !== 'number') return;
+
+    editor
+      .chain()
+      .focus()
+      .command(({ state, tr }) => {
+        const current = tr.doc.nodeAt(pos);
+        if (!current || current.type.name !== 'columnList') return false;
+        const colType = state.schema.nodes.column;
+        const pType = state.schema.nodes.paragraph;
+        if (!colType || !pType) return false;
+        const insertPos = pos + current.nodeSize - 1;
+        tr.insert(insertPos, colType.create(null, pType.create()));
+        const nextCount = current.childCount + 1;
+        const eq = Array.from({ length: nextCount }, () => Number((100 / nextCount).toFixed(2)));
+        tr.setNodeMarkup(pos, undefined, { ...current.attrs, widths: eq });
+        tr.setSelection(TextSelection.near(tr.doc.resolve(insertPos + 2)));
+        return true;
+      })
+      .run();
+  };
+
+  const handleUngroup = () => {
+    if (!editable) return;
+    const pos = typeof getPos === 'function' ? getPos() : undefined;
+    if (typeof pos !== 'number') return;
+
+    editor
+      .chain()
+      .focus()
+      .command(({ state, tr }) => {
+        const current = tr.doc.nodeAt(pos);
+        if (!current || current.type.name !== 'columnList') return false;
+        const blocks: ProseMirrorNode[] = [];
+        current.forEach((col) => {
+          col.forEach((child) => blocks.push(child));
+        });
+        if (blocks.length === 0) {
+          blocks.push(state.schema.nodes.paragraph.create());
+        }
+        tr.replaceWith(pos, pos + current.nodeSize, Fragment.fromArray(blocks));
+        tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(pos + 1, tr.doc.content.size))));
+        return true;
+      })
+      .run();
+  };
+
+  const startResize = (dividerIdx: number, e: React.PointerEvent<HTMLDivElement>) => {
+    if (!editable) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const container = wrapperRef.current;
+    if (!container) return;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.cursor = 'col-resize';
+    const rect = container.getBoundingClientRect();
+    const availableWidth = Math.max(rect.width - (colCount - 1) * 24, 120);
+    const startX = e.clientX;
+    const startWidths = [...normalized];
+    let latestWidths = [...startWidths];
+    const minPct = 18;
+
+    const onMove = (ev: PointerEvent) => {
+      const deltaPct = ((ev.clientX - startX) / availableWidth) * 100;
+      const combined = startWidths[dividerIdx] + startWidths[dividerIdx + 1];
+      const nextLeft = Math.max(minPct, Math.min(combined - minPct, startWidths[dividerIdx] + deltaPct));
+      const nextRight = combined - nextLeft;
+      latestWidths = startWidths.map((w, idx) => {
+        if (idx === dividerIdx) return Number(nextLeft.toFixed(2));
+        if (idx === dividerIdx + 1) return Number(nextRight.toFixed(2));
+        return w;
+      });
+      setDragWidths(latestWidths);
+    };
+
+    const cleanup = () => {
+      document.body.style.cursor = prevCursor;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      setDragWidths(null);
+      updateAttributes({ widths: latestWidths });
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+  };
+
+  const boundaries: number[] = [];
+  let running = 0;
+  for (let i = 0; i < activeWidths.length - 1; i += 1) {
+    running += activeWidths[i];
+    boundaries.push(running);
+  }
+
+  return (
+    <NodeViewWrapper
+      className="group/cols relative my-2"
+      style={{ '--notion-col-template': colTemplate } as React.CSSProperties}
+    >
+      {editable && (
+        <div
+          contentEditable={false}
+          className="notion-hover-reveal absolute -top-3 right-1 z-10 flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--popover-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] opacity-0 shadow-sm transition-opacity group-hover/cols:opacity-100 focus-within:opacity-100"
+        >
+          <Columns2 className="h-3 w-3 opacity-70" />
+          {colCount < 4 && (
+            <button
+              type="button"
+              onClick={handleAddColumn}
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+            >
+              <Plus className="h-3 w-3" />
+              <span>Column</span>
+            </button>
+          )}
+          {hasCustomWidths && (
+            <button
+              type="button"
+              onClick={() => updateAttributes({ widths: null })}
+              className="rounded px-1.5 py-0.5 hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+            >
+              Equalize
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleUngroup}
+            title="Ungroup columns back into vertical blocks"
+            className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 hover:bg-[var(--surface-hover)] hover:text-[#D44C47]"
+          >
+            <Ungroup className="h-3 w-3" />
+            <span>Ungroup</span>
+          </button>
+        </div>
+      )}
+
+      <div ref={wrapperRef} className="relative">
+        <NodeViewContent />
+
+        {editable &&
+          boundaries.map((cumPct, idx) => (
+            <div
+              key={idx}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={`Resize column ${idx + 1} and ${idx + 2}`}
+              contentEditable={false}
+              onPointerDown={(e) => startResize(idx, e)}
+              style={{
+                left: `calc((100% - ${(colCount - 1) * 24}px) * ${(cumPct / 100).toFixed(4)} + ${idx * 24 + 12}px)`,
+              }}
+              className="group/divider absolute inset-y-1 z-10 w-3 -translate-x-1/2 cursor-col-resize select-none"
+            >
+              <div className="mx-auto h-full w-[2px] rounded-full bg-transparent transition-colors group-hover/cols:bg-[var(--border)] group-hover/divider:bg-[#2383E2]" />
+            </div>
+          ))}
+      </div>
+    </NodeViewWrapper>
+  );
+};
+
 export const ColumnListExtension = Node.create({
   name: 'columnList',
   group: 'block',
   content: 'column+',
   defining: true,
+
+  addAttributes() {
+    return {
+      widths: {
+        default: null,
+        parseHTML: (el) => {
+          const raw = el.getAttribute('data-widths');
+          if (!raw) return null;
+          try {
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed : null;
+          } catch {
+            return null;
+          }
+        },
+        renderHTML: (attrs) => (Array.isArray(attrs.widths) ? { 'data-widths': JSON.stringify(attrs.widths) } : {}),
+      },
+    };
+  },
 
   parseHTML() {
     return [{ tag: 'div[data-type="columnList"]' }];
@@ -436,36 +885,141 @@ export const ColumnListExtension = Node.create({
   renderHTML({ HTMLAttributes }) {
     return ['div', mergeAttributes(HTMLAttributes, { 'data-type': 'columnList' }), 0];
   },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(ColumnListNodeView);
+  },
 });
 
 // ---------------------------------------------------------------------------
-// 7. Offline Binary Asset Image Extension (supports folio-asset:// Blobs)
+// 7. Offline Binary Asset Image Extension (supports folio-asset:// Blobs + sizing + captions)
 // ---------------------------------------------------------------------------
-const NotionImageNodeView: React.FC<NodeViewProps> = ({ node, selected }) => {
+const NotionImageNodeView: React.FC<NodeViewProps> = ({ node, selected, updateAttributes, deleteNode, editor }) => {
   const src = (node.attrs.src as string) || '';
   const alt = (node.attrs.alt as string) || 'Image';
+  const width = (node.attrs.width as string) || '100%';
+  const caption = (node.attrs.caption as string) || '';
+  const editable = editor.isEditable;
 
   return (
     <NodeViewWrapper className="my-2">
       <figure
         contentEditable={false}
-        className={`inline-block max-w-full overflow-hidden rounded-[4px] ${
+        style={{ width }}
+        className={`group/img relative inline-block max-w-full rounded-[4px] ${
           selected ? 'ring-2 ring-[#2383E2] ring-offset-1 ring-offset-[var(--background)]' : ''
         }`}
       >
-        <AssetImage
-          src={src}
-          alt={alt}
-          className="block max-h-[540px] max-w-full rounded-[4px] border border-[var(--border)] object-contain"
-        />
+        <div className="relative overflow-hidden rounded-[4px]">
+          <AssetImage
+            src={src}
+            alt={alt}
+            className="block max-h-[540px] w-full rounded-[4px] border border-[var(--border)] object-contain"
+          />
+          {editable && (
+            <div
+              className={`notion-hover-reveal absolute right-2 top-2 flex items-center gap-1 rounded-md border border-black/15 bg-white/90 px-1.5 py-0.5 text-[11px] font-medium text-[#37352F] shadow-sm transition-opacity dark:border-white/15 dark:bg-[#202020]/90 dark:text-[#EBEBEB] ${
+                selected ? 'opacity-100' : 'opacity-0 group-hover/img:opacity-100 focus-within:opacity-100'
+              }`}
+            >
+              {(['50%', '75%', '100%'] as const).map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  onClick={() => updateAttributes({ width: w })}
+                  className={`rounded px-1 py-0.5 ${
+                    width === w ? 'bg-[var(--accent)] text-white' : 'hover:bg-[var(--surface-hover)]'
+                  }`}
+                >
+                  {w === '100%' ? 'Full' : w}
+                </button>
+              ))}
+              <button
+                type="button"
+                aria-label="Remove image"
+                onClick={deleteNode}
+                className="rounded p-0.5 text-[#D44C47] hover:bg-[#FDEBEC] dark:hover:bg-[#3A2222]"
+              >
+                <Trash2 className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {editable ? (
+          <figcaption
+            className={`transition-all ${
+              caption
+                ? 'mt-1.5 h-auto opacity-100'
+                : selected
+                ? 'mt-1.5 h-auto opacity-100'
+                : 'h-0 overflow-hidden opacity-0 group-hover/img:mt-1.5 group-hover/img:h-auto group-hover/img:opacity-100 focus-within:mt-1.5 focus-within:h-auto focus-within:opacity-100'
+            }`}
+          >
+            <input
+              type="text"
+              value={caption}
+              placeholder="Write a caption..."
+              aria-label="Image caption"
+              onMouseDown={(e) => e.stopPropagation()}
+              onChange={(e) => updateAttributes({ caption: e.target.value })}
+              className="w-full bg-transparent text-xs text-[var(--muted-foreground)] placeholder:text-[var(--muted-foreground)]/50 focus:outline-none"
+            />
+          </figcaption>
+        ) : caption ? (
+          <figcaption className="mt-1.5 text-xs text-[var(--muted-foreground)]">{caption}</figcaption>
+        ) : null}
       </figure>
     </NodeViewWrapper>
   );
 };
 
 export const NotionImageExtension = Image.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      width: {
+        default: '100%',
+        parseHTML: (el) => el.getAttribute('data-width') || '100%',
+        renderHTML: (attrs) => (attrs.width ? { 'data-width': attrs.width } : {}),
+      },
+      caption: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-caption') || el.querySelector('figcaption')?.textContent || '',
+        renderHTML: (attrs) => (attrs.caption ? { 'data-caption': attrs.caption } : {}),
+      },
+    };
+  },
+
   addNodeView() {
     return ReactNodeViewRenderer(NotionImageNodeView);
+  },
+});
+
+// ---------------------------------------------------------------------------
+// 7b. Block-Level Notion Background Color Attribute
+// ---------------------------------------------------------------------------
+export const BlockColorExtension = Extension.create({
+  name: 'blockColor',
+
+  addGlobalAttributes() {
+    return [
+      {
+        types: ['paragraph', 'heading', 'blockquote', 'bulletList', 'orderedList', 'taskList'],
+        attributes: {
+          blockColor: {
+            default: null,
+            parseHTML: (element) => element.getAttribute('data-block-color') || null,
+            renderHTML: (attributes) => {
+              if (!attributes.blockColor || attributes.blockColor === 'default') {
+                return {};
+              }
+              return { 'data-block-color': String(attributes.blockColor) };
+            },
+          },
+        },
+      },
+    ];
   },
 });
 
@@ -494,27 +1048,34 @@ export const KeyboardErgonomicsExtension = Extension.create({
           return this.editor.commands.setParagraph();
         }
 
-        // 2. Empty Paragraph inside Blockquote / Callout / Toggle -> unwrap to Paragraph
-        if ($from.parent.type.name === 'paragraph' && $from.parent.textContent.length === 0 && $from.depth >= 2) {
+        // 1b. Empty Code Block -> Paragraph on Backspace
+        if ($from.parent.type.name === 'codeBlock' && $from.parent.textContent.length === 0) {
+          return this.editor.commands.setParagraph();
+        }
+
+        // 2. Empty Paragraph inside Blockquote / Callout / Toggle / Column -> unwrap
+        if ($from.parent.type.name === 'paragraph' && $from.depth >= 2) {
           const parentNode = $from.node(-1);
           const parentName = parentNode.type.name;
 
-          if (parentName === 'blockquote') {
+          if ($from.parent.textContent.length === 0 && parentName === 'blockquote') {
             return this.editor.commands.lift('blockquote');
           }
 
-          if (parentName === 'callout' && parentNode.childCount === 1) {
+          if (parentName === 'callout' && parentNode.childCount === 1 && $from.index(-1) === 0) {
             const containerPos = $from.before(-1);
-            const tr = state.tr.replaceWith(
-              containerPos,
-              containerPos + parentNode.nodeSize,
-              state.schema.nodes.paragraph.create()
-            );
+            const firstChild = parentNode.firstChild;
+            const replacement =
+              firstChild && firstChild.content.size > 0
+                ? state.schema.nodes.paragraph.create(null, firstChild.content)
+                : state.schema.nodes.paragraph.create();
+            const tr = state.tr.replaceWith(containerPos, containerPos + parentNode.nodeSize, replacement);
             view.dispatch(tr);
             return this.editor.commands.setTextSelection(containerPos + 1);
           }
 
           if (
+            $from.parent.textContent.length === 0 &&
             parentName === 'toggle' &&
             parentNode.childCount === 1 &&
             !String(parentNode.attrs.summary ?? '').trim()
@@ -527,6 +1088,43 @@ export const KeyboardErgonomicsExtension = Extension.create({
             );
             view.dispatch(tr);
             return this.editor.commands.setTextSelection(containerPos + 1);
+          }
+
+          if (
+            $from.parent.textContent.length === 0 &&
+            parentName === 'column' &&
+            parentNode.childCount === 1 &&
+            $from.depth >= 3 &&
+            $from.node(-2).type.name === 'columnList'
+          ) {
+            const colList = $from.node(-2);
+            const colListPos = $from.before(-2);
+            if (colList.childCount <= 2) {
+              const blocks: ProseMirrorNode[] = [];
+              colList.forEach((col, _off, idx) => {
+                if (idx !== $from.index(-2)) {
+                  col.forEach((b) => blocks.push(b));
+                }
+              });
+              if (blocks.length === 0) blocks.push(state.schema.nodes.paragraph.create());
+              const tr = state.tr.replaceWith(
+                colListPos,
+                colListPos + colList.nodeSize,
+                Fragment.fromArray(blocks)
+              );
+              tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(colListPos + 1, tr.doc.content.size))));
+              view.dispatch(tr);
+              return true;
+            }
+            const colStart = $from.before(-1);
+            const colEnd = $from.after(-1);
+            const tr = state.tr.delete(colStart, colEnd);
+            const nextCount = colList.childCount - 1;
+            const eq = Array.from({ length: nextCount }, () => Number((100 / nextCount).toFixed(2)));
+            tr.setNodeMarkup(colListPos, undefined, { ...colList.attrs, widths: eq });
+            tr.setSelection(TextSelection.near(tr.doc.resolve(Math.max(1, colStart - 1))));
+            view.dispatch(tr);
+            return true;
           }
         }
 
@@ -554,34 +1152,34 @@ export const KeyboardErgonomicsExtension = Extension.create({
               tr.delete(deleteFrom, deleteTo);
               const mappedAfter = tr.mapping.map(afterPos);
               tr.insert(mappedAfter, state.schema.nodes.paragraph.create());
+              tr.setSelection(TextSelection.create(tr.doc, mappedAfter + 1));
               return true;
             })
-            .setTextSelection(afterPos)
             .run();
         }
 
-        // 2. Double Enter on trailing empty paragraph inside Callout exits into paragraph below
+        // 2. Double Enter on trailing empty paragraph inside Callout or Blockquote exits cleanly
         if (
           $from.parent.type.name === 'paragraph' &&
           $from.parent.textContent.length === 0 &&
           $from.depth >= 2 &&
-          $from.node(-1).type.name === 'callout'
+          ($from.node(-1).type.name === 'callout' || $from.node(-1).type.name === 'blockquote')
         ) {
-          const calloutNode = $from.node(-1);
-          const idxInCallout = $from.index(-1);
-          if (calloutNode.childCount >= 2 && idxInCallout === calloutNode.childCount - 1) {
+          const containerNode = $from.node(-1);
+          const idxInContainer = $from.index(-1);
+          if (containerNode.childCount >= 2 && idxInContainer === containerNode.childCount - 1) {
             const emptyParaStart = $from.before();
             const emptyParaEnd = $from.after();
-            const afterCallout = $from.after(-1);
+            const afterContainer = $from.after(-1);
             return this.editor
               .chain()
               .command(({ tr }) => {
                 tr.delete(emptyParaStart, emptyParaEnd);
-                const mappedAfter = tr.mapping.map(afterCallout);
+                const mappedAfter = tr.mapping.map(afterContainer);
                 tr.insert(mappedAfter, state.schema.nodes.paragraph.create());
+                tr.setSelection(TextSelection.create(tr.doc, mappedAfter + 1));
                 return true;
               })
-              .setTextSelection(afterCallout - (emptyParaEnd - emptyParaStart) + 1)
               .run();
           }
         }
@@ -589,6 +1187,717 @@ export const KeyboardErgonomicsExtension = Extension.create({
         return false;
       },
     };
+  },
+});
+
+// ---------------------------------------------------------------------------
+// 9. Simple Notion Table Block (native inline grid without extra npm packages)
+// ---------------------------------------------------------------------------
+const SimpleTableNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes, deleteNode, editor }) => {
+  const hasHeader = Boolean(node.attrs.hasHeader);
+  const rawRows = Array.isArray(node.attrs.rows) ? (node.attrs.rows as string[][]) : [['Header 1', 'Header 2'], ['', '']];
+  const rows: string[][] = rawRows.length > 0 ? rawRows : [['', '']];
+  const colCount = Math.max(1, ...rows.map((r) => r.length));
+  const normalizedRows = rows.map((r) => Array.from({ length: colCount }, (_, i) => r[i] ?? ''));
+  const editable = editor.isEditable;
+  const cellRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
+
+  useEffect(() => {
+    Object.values(cellRefs.current).forEach((el) => {
+      if (!el) return;
+      el.style.height = 'auto';
+      el.style.height = `${el.scrollHeight}px`;
+    });
+  }, [normalizedRows]);
+
+  const commitRows = (nextRows: string[][]) => {
+    updateAttributes({ rows: nextRows });
+  };
+
+  const updateCell = (r: number, c: number, value: string) => {
+    const next = normalizedRows.map((row, rIdx) =>
+      rIdx === r ? row.map((cell, cIdx) => (cIdx === c ? value : cell)) : row
+    );
+    commitRows(next);
+  };
+
+  const addRow = () => {
+    commitRows([...normalizedRows, Array.from({ length: colCount }, () => '')]);
+  };
+
+  const addColumn = () => {
+    commitRows(normalizedRows.map((row, idx) => [...row, idx === 0 && hasHeader ? `Column ${colCount + 1}` : '']));
+  };
+
+  const deleteRow = (r: number) => {
+    if (normalizedRows.length <= 1) return;
+    commitRows(normalizedRows.filter((_, idx) => idx !== r));
+  };
+
+  const deleteCol = (c: number) => {
+    if (colCount <= 1) return;
+    commitRows(normalizedRows.map((row) => row.filter((_, idx) => idx !== c)));
+  };
+
+  const focusCell = (r: number, c: number) => {
+    window.requestAnimationFrame(() => {
+      cellRefs.current[`${r}:${c}`]?.focus();
+    });
+  };
+
+  return (
+    <NodeViewWrapper className="group/table relative my-3" contentEditable={false}>
+      {editable && (
+        <div className="notion-hover-reveal mb-1 flex items-center justify-between text-[11px] text-[var(--muted-foreground)] opacity-0 transition-opacity group-hover/table:opacity-100 focus-within:opacity-100">
+          <div className="flex items-center gap-1">
+            <span className="inline-flex items-center gap-1 px-1 text-[var(--muted-foreground)]">
+              <Table className="h-3 w-3" />
+              Table
+            </span>
+            <button
+              type="button"
+              onClick={() => updateAttributes({ hasHeader: !hasHeader })}
+              className={`rounded px-1.5 py-0.5 transition-colors ${
+                hasHeader
+                  ? 'bg-[var(--surface-hover)] font-medium text-[var(--foreground)]'
+                  : 'hover:bg-[var(--surface-hover)]'
+              }`}
+            >
+              Header row
+            </button>
+            <button
+              type="button"
+              onClick={addRow}
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+            >
+              <Plus className="h-3 w-3" />
+              Row
+            </button>
+            <button
+              type="button"
+              onClick={addColumn}
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+            >
+              <Plus className="h-3 w-3" />
+              Col
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={deleteNode}
+            aria-label="Delete table"
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[#FDEBEC] hover:text-[#D44C47] dark:hover:bg-[#3A2222]"
+          >
+            <Trash2 className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
+      <div className="overflow-x-auto rounded-[4px] border border-[var(--border)] bg-[var(--background)]">
+        <table className="w-full border-collapse text-left text-[13.5px]">
+          <tbody>
+            {normalizedRows.map((row, rIdx) => {
+              const isHeaderRow = hasHeader && rIdx === 0;
+              return (
+                <tr
+                  key={rIdx}
+                  className={`group/row border-b border-[var(--border)] last:border-b-0 ${
+                    isHeaderRow ? 'bg-[var(--surface-hover)]/75 font-medium' : ''
+                  }`}
+                >
+                  {row.map((cell, cIdx) => (
+                    <td
+                      key={cIdx}
+                      className="group/cell relative min-w-[110px] border-r border-[var(--border)] p-0 align-top last:border-r-0"
+                    >
+                      <textarea
+                        ref={(el) => {
+                          cellRefs.current[`${rIdx}:${cIdx}`] = el;
+                        }}
+                        rows={1}
+                        value={cell}
+                        readOnly={!editable}
+                        aria-label={`Row ${rIdx + 1} Column ${cIdx + 1}`}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onChange={(e) => {
+                          updateCell(rIdx, cIdx, e.target.value.replace(/\r?\n/g, ' '));
+                          e.currentTarget.style.height = 'auto';
+                          e.currentTarget.style.height = `${e.currentTarget.scrollHeight}px`;
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            e.preventDefault();
+                            if (rIdx + 1 < normalizedRows.length) {
+                              focusCell(rIdx + 1, cIdx);
+                            } else if (editable) {
+                              addRow();
+                              focusCell(rIdx + 1, cIdx);
+                            }
+                          } else if (e.key === 'ArrowDown' && rIdx + 1 < normalizedRows.length) {
+                            e.preventDefault();
+                            focusCell(rIdx + 1, cIdx);
+                          } else if (e.key === 'ArrowUp' && rIdx > 0) {
+                            e.preventDefault();
+                            focusCell(rIdx - 1, cIdx);
+                          } else if (e.key === 'Tab' && !e.shiftKey && rIdx === normalizedRows.length - 1 && cIdx === colCount - 1 && editable) {
+                            e.preventDefault();
+                            addRow();
+                            focusCell(rIdx + 1, 0);
+                          }
+                        }}
+                        className="block w-full resize-none overflow-hidden bg-transparent px-2.5 py-1.5 text-[13.5px] leading-snug text-[var(--foreground)] focus:bg-[var(--accent)]/5 focus:outline-none"
+                      />
+                      {editable && rIdx === 0 && colCount > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => deleteCol(cIdx)}
+                          aria-label={`Remove column ${cIdx + 1}`}
+                          className="notion-hover-reveal absolute right-1 top-1 rounded p-0.5 text-[10px] text-[var(--muted-foreground)] opacity-0 hover:bg-[var(--background)] hover:text-[#D44C47] group-hover/cell:opacity-100 focus-visible:opacity-100"
+                        >
+                          ×
+                        </button>
+                      )}
+                      {editable && cIdx === colCount - 1 && normalizedRows.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => deleteRow(rIdx)}
+                          aria-label={`Remove row ${rIdx + 1}`}
+                          className="notion-hover-reveal absolute right-1 bottom-0.5 rounded px-1 text-[11px] text-[var(--muted-foreground)] opacity-0 hover:bg-[var(--background)] hover:text-[#D44C47] group-hover/row:opacity-100 focus-visible:opacity-100"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </td>
+                  ))}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </NodeViewWrapper>
+  );
+};
+
+export const SimpleTableExtension = Node.create({
+  name: 'simpleTable',
+  group: 'block',
+  atom: true,
+
+  addAttributes() {
+    return {
+      hasHeader: { default: true },
+      rows: {
+        default: [
+          ['Column 1', 'Column 2', 'Column 3'],
+          ['', '', ''],
+        ],
+      },
+    };
+  },
+
+  parseHTML() {
+    return [
+      {
+        tag: 'div[data-type="simpleTable"]',
+        getAttrs: (el) => {
+          const dom = el as HTMLElement;
+          let rows: string[][] = [['Column 1', 'Column 2'], ['', '']];
+          try {
+            const parsed = JSON.parse(dom.getAttribute('data-rows') || '[]');
+            if (Array.isArray(parsed) && parsed.length > 0) rows = parsed;
+          } catch {
+            // fallback
+          }
+          return {
+            hasHeader: dom.getAttribute('data-has-header') !== 'false',
+            rows,
+          };
+        },
+      },
+    ];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return [
+      'div',
+      mergeAttributes({
+        'data-type': 'simpleTable',
+        'data-has-header': String(Boolean(HTMLAttributes.hasHeader)),
+        'data-rows': JSON.stringify(HTMLAttributes.rows ?? []),
+      }),
+    ];
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(SimpleTableNodeView);
+  },
+});
+
+// ---------------------------------------------------------------------------
+// 10. Notion Web Bookmark Card
+// ---------------------------------------------------------------------------
+function normalizeSafeHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const BookmarkNodeView: React.FC<NodeViewProps> = ({ node, selected, updateAttributes, deleteNode, editor }) => {
+  const url = (node.attrs.url as string) || '';
+  const title = (node.attrs.title as string) || '';
+  const description = (node.attrs.description as string) || '';
+  const editable = editor.isEditable;
+  const [editing, setEditing] = useState(!url);
+  const [draftUrl, setDraftUrl] = useState(url);
+  const [draftTitle, setDraftTitle] = useState(title);
+  const [draftDesc, setDraftDesc] = useState(description);
+
+  const safeHref = normalizeSafeHttpUrl(url);
+  let domainLabel = url;
+  if (safeHref) {
+    try {
+      domainLabel = new URL(safeHref).hostname.replace(/^www\./, '');
+    } catch {
+      domainLabel = url;
+    }
+  }
+
+  const saveBookmark = () => {
+    const valid = normalizeSafeHttpUrl(draftUrl);
+    if (!valid) return;
+    let derivedTitle = draftTitle.trim();
+    if (!derivedTitle) {
+      try {
+        derivedTitle = new URL(valid).hostname.replace(/^www\./, '');
+      } catch {
+        derivedTitle = valid;
+      }
+    }
+    updateAttributes({
+      url: valid,
+      title: derivedTitle,
+      description: draftDesc.trim(),
+    });
+    setEditing(false);
+  };
+
+  if (editing && editable) {
+    return (
+      <NodeViewWrapper className="my-2.5" contentEditable={false}>
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className="rounded-md border border-[var(--border)] bg-[var(--surface-hover)]/50 p-3 space-y-2"
+        >
+          <div className="flex items-center justify-between text-xs font-medium text-[var(--muted-foreground)]">
+            <span className="inline-flex items-center gap-1.5">
+              <Bookmark className="h-3.5 w-3.5" />
+              Embed web bookmark
+            </span>
+            {url && (
+              <button
+                type="button"
+                onClick={() => setEditing(false)}
+                className="text-xs hover:text-[var(--foreground)]"
+              >
+                Cancel
+              </button>
+            )}
+          </div>
+          <input
+            type="url"
+            value={draftUrl}
+            onChange={(e) => setDraftUrl(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                e.preventDefault();
+                saveBookmark();
+              }
+            }}
+            placeholder="https://notion.so/..."
+            autoFocus
+            className="w-full rounded border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-sm text-[var(--foreground)] focus:border-[var(--accent)] focus:outline-none"
+          />
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <input
+              type="text"
+              value={draftTitle}
+              onChange={(e) => setDraftTitle(e.target.value)}
+              placeholder="Title (optional)"
+              className="rounded border border-[var(--border)] bg-[var(--background)] px-2.5 py-1 text-xs text-[var(--foreground)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <input
+              type="text"
+              value={draftDesc}
+              onChange={(e) => setDraftDesc(e.target.value)}
+              placeholder="Description (optional)"
+              className="rounded border border-[var(--border)] bg-[var(--background)] px-2.5 py-1 text-xs text-[var(--foreground)] focus:border-[var(--accent)] focus:outline-none"
+            />
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={deleteNode}
+              className="rounded px-2 py-1 text-xs text-[var(--muted-foreground)] hover:text-[#D44C47]"
+            >
+              Remove
+            </button>
+            <button
+              type="button"
+              onClick={saveBookmark}
+              disabled={!normalizeSafeHttpUrl(draftUrl)}
+              className="rounded bg-[#2383E2] px-3 py-1 text-xs font-medium text-white hover:bg-[#1b6ec2] disabled:opacity-40"
+            >
+              Create bookmark
+            </button>
+          </div>
+        </div>
+      </NodeViewWrapper>
+    );
+  }
+
+  return (
+    <NodeViewWrapper className="my-2.5" contentEditable={false}>
+      <div
+        className={`group/bm relative flex items-stretch justify-between gap-3 rounded-[4px] border bg-[var(--background)] px-3.5 py-2.5 transition-colors hover:bg-[var(--surface-hover)]/60 ${
+          selected
+            ? 'border-[#2383E2] ring-2 ring-[#2383E2]/40'
+            : 'border-[var(--border)]'
+        }`}
+      >
+        <a
+          href={safeHref ?? undefined}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => {
+            if (!safeHref) e.preventDefault();
+          }}
+          className="min-w-0 flex-1 space-y-1 text-left focus:outline-none"
+        >
+          <div className="truncate text-[14px] font-medium text-[var(--foreground)]">
+            {title || domainLabel || 'Web bookmark'}
+          </div>
+          {description && (
+            <div className="line-clamp-2 text-[12px] leading-snug text-[var(--muted-foreground)]">
+              {description}
+            </div>
+          )}
+          <div className="flex items-center gap-1.5 pt-0.5 text-[11.5px] text-[var(--muted-foreground)]">
+            <ExternalLink className="h-3 w-3 shrink-0 opacity-75" />
+            <span className="truncate">{safeHref || url}</span>
+          </div>
+        </a>
+
+        {editable && (
+          <div className="notion-hover-reveal flex shrink-0 items-start gap-1 opacity-0 transition-opacity group-hover/bm:opacity-100 focus-within:opacity-100">
+            <button
+              type="button"
+              aria-label="Edit bookmark"
+              onClick={() => {
+                setDraftUrl(url);
+                setDraftTitle(title);
+                setDraftDesc(description);
+                setEditing(true);
+              }}
+              className="rounded p-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Remove bookmark"
+              onClick={deleteNode}
+              className="rounded p-1 text-[var(--muted-foreground)] hover:bg-[#FDEBEC] hover:text-[#D44C47] dark:hover:bg-[#3A2222]"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+    </NodeViewWrapper>
+  );
+};
+
+export const BookmarkExtension = Node.create({
+  name: 'bookmark',
+  group: 'block',
+  atom: true,
+
+  addAttributes() {
+    return {
+      url: { default: '' },
+      title: { default: '' },
+      description: { default: '' },
+    };
+  },
+
+  parseHTML() {
+    return [
+      {
+        tag: 'div[data-type="bookmark"]',
+        getAttrs: (el) => {
+          const dom = el as HTMLElement;
+          return {
+            url: dom.getAttribute('data-url') || '',
+            title: dom.getAttribute('data-title') || '',
+            description: dom.getAttribute('data-description') || '',
+          };
+        },
+      },
+    ];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return [
+      'div',
+      mergeAttributes({
+        'data-type': 'bookmark',
+        'data-url': HTMLAttributes.url || '',
+        'data-title': HTMLAttributes.title || '',
+        'data-description': HTMLAttributes.description || '',
+      }),
+    ];
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(BookmarkNodeView);
+  },
+});
+
+// ---------------------------------------------------------------------------
+// 11. Live Table of Contents Block
+// ---------------------------------------------------------------------------
+interface TocHeading {
+  id: string;
+  level: number;
+  text: string;
+  pos: number;
+}
+
+const TableOfContentsNodeView: React.FC<NodeViewProps> = ({ editor, deleteNode }) => {
+  const [headings, setHeadings] = useState<TocHeading[]>([]);
+  const signatureRef = useRef('');
+
+  useEffect(() => {
+    const collect = () => {
+      const next: TocHeading[] = [];
+      editor.state.doc.descendants((node, pos) => {
+        if (node.type.name === 'heading') {
+          const text = node.textContent.trim();
+          if (text) {
+            next.push({
+              id: `${pos}-${text}`,
+              level: Number(node.attrs.level) || 1,
+              text,
+              pos,
+            });
+          }
+        }
+        return true;
+      });
+      const sig = next.map((h) => `${h.level}:${h.pos}:${h.text}`).join('|');
+      if (sig !== signatureRef.current) {
+        signatureRef.current = sig;
+        setHeadings(next);
+      }
+    };
+
+    collect();
+    const onTx = ({ transaction }: { transaction: { docChanged: boolean } }) => {
+      if (transaction.docChanged) collect();
+    };
+    editor.on('transaction', onTx);
+    return () => {
+      editor.off('transaction', onTx);
+    };
+  }, [editor]);
+
+  const jumpToHeading = (pos: number) => {
+    // Expand any collapsed ancestor toggle blocks before scrolling
+    const resolved = editor.state.doc.resolve(Math.min(pos + 1, editor.state.doc.content.size));
+    for (let d = resolved.depth; d >= 1; d -= 1) {
+      const ancestor = resolved.node(d);
+      if (ancestor.type.name === 'toggle' && !ancestor.attrs.open) {
+        const ancestorPos = resolved.before(d);
+        editor.view.dispatch(
+          editor.state.tr.setNodeMarkup(ancestorPos, undefined, { ...ancestor.attrs, open: true })
+        );
+      }
+    }
+    window.requestAnimationFrame(() => {
+      const dom = editor.view.nodeDOM(pos);
+      if (dom instanceof HTMLElement) {
+        dom.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      if (editor.isEditable) {
+        editor.chain().focus().setTextSelection(Math.min(pos + 1, editor.state.doc.content.size)).run();
+      }
+    });
+  };
+
+  return (
+    <NodeViewWrapper className="group/toc relative my-2.5" contentEditable={false}>
+      <div className="rounded-md px-2 py-1.5 text-[13.5px] transition-colors hover:bg-[var(--surface-hover)]/40">
+        {editor.isEditable && (
+          <button
+            type="button"
+            onClick={deleteNode}
+            aria-label="Remove table of contents"
+            className="notion-hover-reveal float-right rounded p-1 text-[var(--muted-foreground)] opacity-0 transition-opacity hover:bg-[var(--surface-hover)] hover:text-[#D44C47] group-hover/toc:opacity-100 focus-visible:opacity-100"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        )}
+
+        {headings.length === 0 ? (
+          <div className="flex items-center gap-2 py-1 text-xs text-[var(--muted-foreground)]">
+            <ListTree className="h-3.5 w-3.5 opacity-70" />
+            <span>Add headings (H1–H3) to build a Table of Contents.</span>
+          </div>
+        ) : (
+          <nav aria-label="Document table of contents" className="space-y-0.5">
+            {headings.map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                onClick={() => jumpToHeading(h.pos)}
+                style={{ paddingLeft: `${Math.max(0, h.level - 1) * 16}px` }}
+                className="block w-full text-left py-0.5 text-[var(--muted-foreground)] underline decoration-[var(--border-strong)] underline-offset-2 hover:text-[var(--foreground)] transition-colors truncate"
+              >
+                {h.text}
+              </button>
+            ))}
+          </nav>
+        )}
+      </div>
+    </NodeViewWrapper>
+  );
+};
+
+export const TableOfContentsExtension = Node.create({
+  name: 'tableOfContents',
+  group: 'block',
+  atom: true,
+
+  parseHTML() {
+    return [{ tag: 'div[data-type="tableOfContents"]' }];
+  },
+
+  renderHTML() {
+    return ['div', { 'data-type': 'tableOfContents' }];
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(TableOfContentsNodeView);
+  },
+});
+
+// ---------------------------------------------------------------------------
+// 12. In-Page Find & Replace Match Highlighter
+// ---------------------------------------------------------------------------
+export interface FindMatchRange {
+  from: number;
+  to: number;
+}
+
+export interface FindHighlightState {
+  query: string;
+  activeIndex: number;
+  matches: FindMatchRange[];
+}
+
+export const findHighlightPluginKey = new PluginKey<FindHighlightState>('folioFindHighlight');
+
+export function collectFindMatches(doc: ProseMirrorNode, rawQuery: string): FindMatchRange[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return [];
+  const matches: FindMatchRange[] = [];
+
+  doc.descendants((node, pos) => {
+    if (!node.isTextblock) return true;
+    let blockText = '';
+    const charPositions: number[] = [];
+    let cursor = pos + 1;
+    node.forEach((child) => {
+      if (child.isText && child.text) {
+        for (let i = 0; i < child.text.length; i += 1) {
+          blockText += child.text[i];
+          charPositions.push(cursor + i);
+        }
+      } else if (child.isInline) {
+        const fallback = ' ';
+        blockText += fallback;
+        charPositions.push(cursor);
+      }
+      cursor += child.nodeSize;
+    });
+
+    const lower = blockText.toLowerCase();
+    let idx = lower.indexOf(query);
+    while (idx !== -1) {
+      const from = charPositions[idx];
+      const lastCharIdx = idx + query.length - 1;
+      const to = (charPositions[lastCharIdx] ?? from) + 1;
+      if (typeof from === 'number' && to > from) {
+        matches.push({ from, to });
+      }
+      idx = lower.indexOf(query, idx + query.length);
+    }
+    return false;
+  });
+
+  return matches;
+}
+
+export const FindHighlightExtension = Extension.create({
+  name: 'findHighlight',
+
+  addProseMirrorPlugins() {
+    return [
+      new Plugin<FindHighlightState>({
+        key: findHighlightPluginKey,
+        state: {
+          init: () => ({ query: '', activeIndex: 0, matches: [] }),
+          apply: (tr, prev, _oldState, newState) => {
+            const meta = tr.getMeta(findHighlightPluginKey) as
+              | { query?: string; activeIndex?: number }
+              | undefined;
+            if (!meta && !tr.docChanged) return prev;
+            const query = meta?.query !== undefined ? meta.query : prev.query;
+            const matches =
+              meta?.query !== undefined || tr.docChanged
+                ? collectFindMatches(newState.doc, query)
+                : prev.matches;
+            const rawIdx = meta?.activeIndex !== undefined ? meta.activeIndex : prev.activeIndex;
+            const activeIndex = matches.length > 0 ? ((rawIdx % matches.length) + matches.length) % matches.length : 0;
+            return { query, activeIndex, matches };
+          },
+        },
+        props: {
+          decorations: (state) => {
+            const pluginState = findHighlightPluginKey.getState(state);
+            if (!pluginState || pluginState.matches.length === 0) return DecorationSet.empty;
+            const decos = pluginState.matches.map((m, idx) =>
+              Decoration.inline(m.from, m.to, {
+                class: idx === pluginState.activeIndex ? 'notion-find-match-active' : 'notion-find-match',
+              })
+            );
+            return DecorationSet.create(state.doc, decos);
+          },
+        },
+      }),
+    ];
   },
 });
 

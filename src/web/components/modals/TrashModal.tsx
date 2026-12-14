@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { RotateCcw, Search, Trash2, X } from 'lucide-react';
 import { useWorkspace } from '../../store/WorkspaceContext';
+import { PageIcon } from '../common/EmojiPicker';
+import { ModalDialog } from '../common/ModalDialog';
 
 interface TrashModalProps {
   open: boolean;
@@ -23,17 +25,8 @@ export const TrashModal: React.FC<TrashModalProps> = ({ open, onClose }) => {
   if (!open) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 dark:bg-black/60"
-      onClick={onClose}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Trash"
-        onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[75vh] w-full max-w-[500px] flex-col overflow-hidden rounded-xl bg-[var(--popover-bg)] notion-popover"
-      >
+    <ModalDialog open={open} onClose={onClose} ariaLabel="Trash" className="w-full max-w-[500px]">
+      <div className="flex max-h-[75vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--popover-bg)] notion-popover">
         <div className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3">
           <div className="flex items-center gap-2">
             <Trash2 className="h-4 w-4 text-[var(--muted-foreground)]" />
@@ -75,7 +68,9 @@ export const TrashModal: React.FC<TrashModalProps> = ({ open, onClose }) => {
                   className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 hover:bg-[var(--surface-hover)]"
                 >
                   <div className="flex min-w-0 items-center gap-2">
-                    <span className="text-sm">{page.icon || '📄'}</span>
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center text-sm">
+                      <PageIcon icon={page.icon} kind={page.kind} className="h-4 w-4 text-sm" />
+                    </span>
                     <div className="min-w-0">
                       <div className="truncate text-[13px] font-medium text-[var(--foreground)]">
                         {page.title || 'Untitled'}
@@ -155,6 +150,6 @@ export const TrashModal: React.FC<TrashModalProps> = ({ open, onClose }) => {
           </div>
         )}
       </div>
-    </div>
+    </ModalDialog>
   );
 };

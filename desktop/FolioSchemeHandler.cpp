@@ -21,12 +21,11 @@ FolioSchemeHandler::FolioSchemeHandler(const QString& webDistDir, QObject* paren
 
 void FolioSchemeHandler::registerScheme()
 {
-    QWebEngineUrlScheme scheme(QByteArray(kSchemeName));
+    QWebEngineUrlScheme scheme{QByteArray(kSchemeName)};
     scheme.setSyntax(QWebEngineUrlScheme::Syntax::Host);
     scheme.setDefaultPort(QWebEngineUrlScheme::PortUnspecified);
     scheme.setFlags(
         QWebEngineUrlScheme::SecureScheme
-        | QWebEngineUrlScheme::LocalAccessAllowed
         | QWebEngineUrlScheme::CorsEnabled
         | QWebEngineUrlScheme::FetchApiAllowed
     );

@@ -7,6 +7,7 @@ import type {
   PageRecord,
   PropertyType,
   PropertyValue,
+  RichDocNode,
   ThemeMode,
   WorkspaceData,
 } from '../types';
@@ -23,19 +24,102 @@ import {
 } from '../core/nativeBridge';
 import {
   buildMarkdownMirrorMap,
+  collectReferencedAssetBackups,
   type DirectoryHandleLike,
   isLocalFolderSyncSupported,
+  loadPersistedSyncDirHandle,
   loadWorkspaceFromIndexedDb,
   pickLocalSyncDirectory,
+  pruneUnusedAssets,
+  restoreAssetsFromBackup,
+  savePersistedSyncDirHandle,
   saveWorkspaceDeltaToIndexedDb,
   saveWorkspaceToIndexedDb,
   syncWorkspaceToDirectory,
+  type WorkspaceAssetBackupEntry,
 } from '../core/storage';
-import { WORKSPACE_TEMPLATES } from '../core/templates';
+import type { WorkspaceTemplate } from '../core/templates';
 import { collectDescendantIds, reparentOrReorderPage, type TreeDropPosition } from '../core/workspaceGraph';
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function updateWikilinkTitlesInDoc(
+  doc: RichDocNode,
+  targetPageId: string,
+  nextTitle: string
+): RichDocNode {
+  let changed = false;
+  const walk = (node: RichDocNode): RichDocNode => {
+    let nextAttrs = node.attrs;
+    if (
+      node.type === 'wikilink' &&
+      node.attrs?.pageId === targetPageId &&
+      node.attrs.title !== nextTitle
+    ) {
+      changed = true;
+      nextAttrs = { ...node.attrs, title: nextTitle };
+    }
+    let nextContent = node.content;
+    if (node.content) {
+      let childChanged = false;
+      const mapped = node.content.map((child) => {
+        const res = walk(child);
+        if (res !== child) childChanged = true;
+        return res;
+      });
+      if (childChanged) {
+        changed = true;
+        nextContent = mapped;
+      }
+    }
+    if (nextAttrs === node.attrs && nextContent === node.content) return node;
+    return { ...node, attrs: nextAttrs, content: nextContent };
+  };
+  const updated = walk(doc);
+  return changed ? updated : doc;
+}
+
+const DISCRETE_PAGE_UNDO_KEYS: Array<keyof PageRecord> = [
+  'icon',
+  'cover',
+  'favorite',
+  'locked',
+  'fontStyle',
+  'smallText',
+  'fullWidth',
+  'pageProperties',
+];
+
+function collectInlineDbIdsFromDoc(doc: RichDocNode | undefined, out = new Set<string>()): Set<string> {
+  if (!doc) return out;
+  if (doc.type === 'inlineDatabase' && typeof doc.attrs?.databaseId === 'string' && doc.attrs.databaseId) {
+    out.add(doc.attrs.databaseId);
+  }
+  if (doc.content) {
+    for (const child of doc.content) {
+      collectInlineDbIdsFromDoc(child, out);
+    }
+  }
+  return out;
+}
+
+function remapInlineDbIdsInDoc(doc: RichDocNode, idMap: Map<string, string>): RichDocNode {
+  const cloned = structuredClone(doc);
+  const walk = (node: RichDocNode): void => {
+    if (node.type === 'inlineDatabase' && typeof node.attrs?.databaseId === 'string') {
+      const mapped = idMap.get(node.attrs.databaseId);
+      if (mapped) {
+        node.attrs = { ...node.attrs, databaseId: mapped };
+      }
+    }
+    if (node.content) {
+      for (const child of node.content) walk(child);
+    }
+  };
+  walk(cloned);
+  return cloned;
 }
 
 export interface CreatePageOptions {
@@ -44,31 +128,48 @@ export interface CreatePageOptions {
   title?: string;
   icon?: string;
   templateId?: string;
+  template?: WorkspaceTemplate;
   selectAfter?: boolean;
 }
 
-export interface WorkspaceContextValue {
-  workspace: WorkspaceData;
-  isHydrating: boolean;
-  activePage: PageRecord | null;
-  sidePeekPageId: string | null;
+export interface ToastNotification {
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
+export interface WorkspaceActionsValue {
   setSidePeekPageId: (pageId: string | null) => void;
-  canGoBack: boolean;
-  canGoForward: boolean;
   goBack: () => void;
   goForward: () => void;
   selectPage: (pageId: string) => void;
   movePage: (draggedId: string, targetId: string, position: TreeDropPosition) => void;
+  movePageStep: (pageId: string, direction: 'up' | 'down' | 'root') => void;
+  renameWorkspace: (name: string) => void;
   createPage: (opts?: CreatePageOptions) => string;
   createInlineDatabase: (hostPageId: string, title?: string) => string;
   updatePage: (pageId: string, patch: Partial<PageRecord>) => void;
-  duplicatePage: (pageId: string) => string | null;
+  duplicatePage: (pageId: string, opts?: { selectAfter?: boolean }) => string | null;
   trashPage: (pageId: string) => void;
+  trashPages: (pageIds: string[]) => void;
   restorePage: (pageId: string) => void;
   deletePagePermanently: (pageId: string) => void;
   emptyTrash: () => void;
+  undoWorkspace: () => void;
+  redoWorkspace: () => void;
+  updateDatabaseSchema: (databaseId: string, patch: Partial<DatabaseSchema>) => void;
   addDatabaseRow: (databaseId: string, initialValues?: Record<string, PropertyValue>, title?: string) => string;
+  reorderDatabaseRow: (
+    databaseId: string,
+    draggedRowId: string,
+    targetRowId: string,
+    position: 'before' | 'after'
+  ) => void;
   updateDatabaseRowValue: (rowId: string, columnId: string, value: PropertyValue) => void;
+  updateDatabaseRowValues: (
+    updates: Array<{ rowId: string; columnId: string; value: PropertyValue }>,
+    recordUndo?: boolean
+  ) => void;
   addDatabaseColumn: (databaseId: string, name: string, type: PropertyType) => string;
   updateDatabaseColumn: (databaseId: string, columnId: string, patch: Partial<DatabaseColumn>) => void;
   deleteDatabaseColumn: (databaseId: string, columnId: string) => void;
@@ -78,34 +179,66 @@ export interface WorkspaceContextValue {
   setActiveDatabaseView: (databaseId: string, viewId: string) => void;
   setThemeMode: (mode: ThemeMode) => void;
   toggleThemeQuick: () => void;
-  resolvedDark: boolean;
-  importWorkspaceData: (data: WorkspaceData) => void;
+  importWorkspaceData: (
+    data: WorkspaceData,
+    assets?: Record<string, WorkspaceAssetBackupEntry>
+  ) => Promise<void>;
   importMarkdownText: (filename: string, rawText: string) => string;
   resetDemoWorkspace: () => void;
+  connectLocalFolder: () => Promise<void>;
+  syncLocalFolderNow: () => Promise<void>;
+  flushPersistenceNow: (notify?: boolean) => Promise<void>;
+  registerFlushHook: (fn: () => void) => () => void;
+  getAllActivePages: () => PageRecord[];
+  showToast: (message: string, action?: { label: string; onClick: () => void }) => void;
+}
+
+export interface WorkspaceContextValue extends WorkspaceActionsValue {
+  workspace: WorkspaceData;
+  workspaceResetEpoch: number;
+  isHydrating: boolean;
+  activePage: PageRecord | null;
+  sidePeekPageId: string | null;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  canUndoWorkspace: boolean;
+  canRedoWorkspace: boolean;
+  resolvedDark: boolean;
   localSyncSupported: boolean;
   localSyncFolderName: string | null;
   lastSyncedAt: number | null;
   nativePlatformInfo: QtNativePlatformInfo | null;
-  connectLocalFolder: () => Promise<void>;
-  syncLocalFolderNow: () => Promise<void>;
-  toastMessage: string | null;
-  showToast: (message: string) => void;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
+const WorkspaceActionsContext = createContext<WorkspaceActionsValue | null>(null);
+const WorkspaceToastContext = createContext<ToastNotification | null>(null);
+
+declare global {
+  interface Window {
+    __folioFlushPersistence?: () => Promise<void>;
+  }
+}
 
 export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [workspace, setWorkspace] = useState<WorkspaceData>(() => createSeedWorkspace());
+  const [workspaceResetEpoch, setWorkspaceResetEpoch] = useState(0);
   const [isHydrating, setIsHydrating] = useState(true);
   const [sidePeekPageId, setSidePeekPageId] = useState<string | null>(null);
-  const [navHistory, setNavHistory] = useState<string[]>(['page-welcome']);
-  const [navIndex, setNavIndex] = useState<number>(0);
+  const [nav, setNav] = useState<{ history: string[]; index: number }>({
+    history: ['page-welcome'],
+    index: 0,
+  });
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia
       ? window.matchMedia('(prefers-color-scheme: dark)').matches
       : false
   );
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastNotification, setToastNotification] = useState<ToastNotification | null>(null);
+  const [historyFlags, setHistoryFlags] = useState<{ canUndo: boolean; canRedo: boolean }>({
+    canUndo: false,
+    canRedo: false,
+  });
   const [localSyncFolderName, setLocalSyncFolderName] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [nativePlatformInfo, setNativePlatformInfo] = useState<QtNativePlatformInfo | null>(null);
@@ -115,31 +248,91 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const toastTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const latestWorkspaceRef = useRef<WorkspaceData>(workspace);
+  const latestNavRef = useRef(nav);
+  const sidePeekRef = useRef(sidePeekPageId);
+  const systemDarkRef = useRef(systemDark);
   const persistedSnapshotRef = useRef<WorkspaceData | null>(null);
   const needsFullReplaceRef = useRef(false);
   const hydratedRef = useRef(false);
+  const flushHooksRef = useRef<Set<() => void>>(new Set());
+  const undoStackRef = useRef<WorkspaceData[]>([]);
+  const redoStackRef = useRef<WorkspaceData[]>([]);
 
   latestWorkspaceRef.current = workspace;
+  latestNavRef.current = nav;
+  sidePeekRef.current = sidePeekPageId;
+  systemDarkRef.current = systemDark;
 
-  const showToast = useCallback((message: string) => {
-    setToastMessage(message);
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setToastMessage(null);
-    }, 2600);
+  const commitWorkspace = useCallback(
+    (updater: (prev: WorkspaceData) => WorkspaceData, recordUndo = false): WorkspaceData => {
+      const prev = latestWorkspaceRef.current;
+      const next = updater(prev);
+      if (next === prev) return prev;
+      if (recordUndo) {
+        undoStackRef.current.push(prev);
+        if (undoStackRef.current.length > 25) undoStackRef.current.shift();
+        redoStackRef.current = [];
+        setHistoryFlags({ canUndo: undoStackRef.current.length > 0, canRedo: false });
+      }
+      latestWorkspaceRef.current = next;
+      setWorkspace(next);
+      return next;
+    },
+    []
+  );
+
+  const pushNavHistory = useCallback((pageId: string) => {
+    if (!pageId) return;
+    setNav((prev) => {
+      if (prev.history[prev.index] === pageId) return prev;
+      const truncated = prev.history.slice(0, prev.index + 1);
+      const nextHistory = [...truncated, pageId].slice(-60);
+      return { history: nextHistory, index: nextHistory.length - 1 };
+    });
   }, []);
 
-  const flushIncrementalPersistence = useCallback(() => {
+  const showToast = useCallback(
+    (message: string, action?: { label: string; onClick: () => void }) => {
+      setToastNotification({
+        message,
+        actionLabel: action?.label,
+        onAction: action?.onClick,
+      });
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(() => {
+        setToastNotification(null);
+      }, action ? 4500 : 2600);
+    },
+    []
+  );
+
+  const registerFlushHook = useCallback((fn: () => void) => {
+    flushHooksRef.current.add(fn);
+    return () => {
+      flushHooksRef.current.delete(fn);
+    };
+  }, []);
+
+  const flushIncrementalPersistence = useCallback(async (): Promise<void> => {
     if (!hydratedRef.current) return;
+    // Flush child editors synchronously before reading workspace snapshot
+    for (const hook of flushHooksRef.current) {
+      try {
+        hook();
+      } catch {
+        // ignore child flush errors
+      }
+    }
+
     const current = latestWorkspaceRef.current;
     const prev = persistedSnapshotRef.current;
 
     if (!prev || needsFullReplaceRef.current) {
       needsFullReplaceRef.current = false;
       persistedSnapshotRef.current = current;
-      void saveWorkspaceToIndexedDb(current);
+      await saveWorkspaceToIndexedDb(current);
       return;
     }
 
@@ -167,8 +360,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       prev.workspaceName !== current.workspaceName ||
       prev.version !== current.version;
 
-    persistedSnapshotRef.current = current;
-
     if (
       dirtyPages.length === 0 &&
       deletedPageIds.length === 0 &&
@@ -179,7 +370,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return;
     }
 
-    void saveWorkspaceDeltaToIndexedDb(
+    const committed = await saveWorkspaceDeltaToIndexedDb(
       {
         dirtyPages,
         deletedPageIds,
@@ -194,9 +385,24 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       current
     );
+    if (committed) {
+      persistedSnapshotRef.current = current;
+    }
   }, []);
 
-  // Hydrate from IndexedDB on startup
+  const flushPersistenceNow = useCallback(
+    async (notify = false): Promise<void> => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      await flushIncrementalPersistence();
+      if (notify) showToast('Saved offline');
+    },
+    [flushIncrementalPersistence, showToast]
+  );
+
+  // Hydrate from IndexedDB on startup + restore persisted local folder handle
   useEffect(() => {
     let active = true;
     loadWorkspaceFromIndexedDb()
@@ -204,12 +410,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (!active) return;
         if (loaded) {
           persistedSnapshotRef.current = loaded;
+          latestWorkspaceRef.current = loaded;
           setWorkspace(loaded);
-          setNavHistory([loaded.activePageId]);
-          setNavIndex(0);
+          setWorkspaceResetEpoch((e) => e + 1);
+          setNav({ history: loaded.activePageId ? [loaded.activePageId] : [], index: 0 });
         } else {
-          // Persist initial starter workspace cleanly once
-          needsFullReplaceRef.current = true;
+          const initial = latestWorkspaceRef.current;
+          persistedSnapshotRef.current = initial;
+          void saveWorkspaceToIndexedDb(initial);
         }
       })
       .finally(() => {
@@ -218,6 +426,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           setIsHydrating(false);
         }
       });
+
+    if (!isQtDesktopEnvironment()) {
+      void loadPersistedSyncDirHandle().then((handle) => {
+        if (active && handle) {
+          dirHandleRef.current = handle;
+          setLocalSyncFolderName(handle.name);
+        }
+      });
+    }
+
     return () => {
       active = false;
     };
@@ -230,7 +448,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       window.clearTimeout(saveTimerRef.current);
     }
     saveTimerRef.current = window.setTimeout(() => {
-      flushIncrementalPersistence();
+      void flushIncrementalPersistence();
     }, 300);
 
     return () => {
@@ -241,13 +459,20 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [workspace, flushIncrementalPersistence]);
 
   useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') flushIncrementalPersistence();
+    const flushNow = () => {
+      void flushIncrementalPersistence();
     };
-    window.addEventListener('beforeunload', flushIncrementalPersistence);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushNow();
+    };
+    window.__folioFlushPersistence = () => flushIncrementalPersistence();
+    window.addEventListener('beforeunload', flushNow);
+    window.addEventListener('pagehide', flushNow);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      window.removeEventListener('beforeunload', flushIncrementalPersistence);
+      delete window.__folioFlushPersistence;
+      window.removeEventListener('beforeunload', flushNow);
+      window.removeEventListener('pagehide', flushNow);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [flushIncrementalPersistence]);
@@ -271,7 +496,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     void qtSubscribeSystemTheme((isDark) => {
       if (active) setSystemDark(isDark);
     }).then((fn) => {
-      unsub = fn;
+      if (!active) {
+        fn();
+      } else {
+        unsub = fn;
+      }
     });
 
     return () => {
@@ -299,12 +528,23 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     } else {
       root.classList.remove('dark');
     }
+    try {
+      localStorage.setItem('folio_theme_dark_cache', resolvedDark ? '1' : '0');
+      localStorage.setItem('folio_theme_mode_cache', workspace.themeMode);
+    } catch {
+      // ignore storage errors
+    }
+    const schemeMeta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+    if (schemeMeta) {
+      schemeMeta.content =
+        workspace.themeMode === 'auto' ? 'light dark' : workspace.themeMode;
+    }
     const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
     if (themeMeta) {
       themeMeta.content = resolvedDark ? '#191919' : '#FFFFFF';
     }
     void qtNotifyThemeChanged(resolvedDark);
-  }, [resolvedDark]);
+  }, [resolvedDark, workspace.themeMode]);
 
   // Update browser tab title dynamically
   const activePage = workspace.pages[workspace.activePageId] ?? null;
@@ -316,216 +556,293 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [activePage?.title]);
 
-  const selectPage = useCallback((pageId: string) => {
-    setWorkspace((prev) => {
-      const target = prev.pages[pageId];
-      if (!target || target.trashedAt !== null) return prev;
-      if (prev.activePageId === pageId) return prev;
-      return { ...prev, activePageId: pageId };
-    });
-    setSidePeekPageId(null);
-    setNavHistory((prev) => {
-      if (prev[navIndex] === pageId) return prev;
-      const truncated = prev.slice(0, navIndex + 1);
-      const next = [...truncated, pageId].slice(-60);
-      setNavIndex(next.length - 1);
-      return next;
-    });
-  }, [navIndex]);
+  const selectPage = useCallback(
+    (pageId: string) => {
+      const target = latestWorkspaceRef.current.pages[pageId];
+      if (!target || target.trashedAt !== null) return;
+      commitWorkspace((prev) => {
+        const currentTarget = prev.pages[pageId];
+        if (!currentTarget || currentTarget.trashedAt !== null) return prev;
+        if (prev.activePageId === pageId) return prev;
+        return { ...prev, activePageId: pageId };
+      });
+      setSidePeekPageId(null);
+      pushNavHistory(pageId);
+    },
+    [commitWorkspace, pushNavHistory]
+  );
 
   const goBack = useCallback(() => {
-    if (navIndex <= 0) return;
-    const targetId = navHistory[navIndex - 1];
-    if (!targetId || !latestWorkspaceRef.current.pages[targetId]) return;
-    setNavIndex((i) => Math.max(0, i - 1));
-    setWorkspace((prev) => ({ ...prev, activePageId: targetId }));
-    setSidePeekPageId(null);
-  }, [navHistory, navIndex]);
+    const pages = latestWorkspaceRef.current.pages;
+    const currentNav = latestNavRef.current;
+    let nextIdx = currentNav.index - 1;
+    while (nextIdx >= 0) {
+      const candidate = currentNav.history[nextIdx];
+      const page = candidate ? pages[candidate] : undefined;
+      if (page && page.trashedAt === null) {
+        setNav((prev) => ({ ...prev, index: nextIdx }));
+        commitWorkspace((prev) => ({ ...prev, activePageId: page.id }));
+        setSidePeekPageId(null);
+        return;
+      }
+      nextIdx--;
+    }
+  }, [commitWorkspace]);
 
   const goForward = useCallback(() => {
-    if (navIndex >= navHistory.length - 1) return;
-    const targetId = navHistory[navIndex + 1];
-    if (!targetId || !latestWorkspaceRef.current.pages[targetId]) return;
-    setNavIndex((i) => Math.min(navHistory.length - 1, i + 1));
-    setWorkspace((prev) => ({ ...prev, activePageId: targetId }));
-    setSidePeekPageId(null);
-  }, [navHistory, navIndex]);
+    const pages = latestWorkspaceRef.current.pages;
+    const currentNav = latestNavRef.current;
+    let nextIdx = currentNav.index + 1;
+    while (nextIdx < currentNav.history.length) {
+      const candidate = currentNav.history[nextIdx];
+      const page = candidate ? pages[candidate] : undefined;
+      if (page && page.trashedAt === null) {
+        setNav((prev) => ({ ...prev, index: nextIdx }));
+        commitWorkspace((prev) => ({ ...prev, activePageId: page.id }));
+        setSidePeekPageId(null);
+        return;
+      }
+      nextIdx++;
+    }
+  }, [commitWorkspace]);
 
-  const movePage = useCallback((draggedId: string, targetId: string, position: TreeDropPosition) => {
-    setWorkspace((prev) => {
-      const nextPages = reparentOrReorderPage(prev.pages, draggedId, targetId, position);
-      if (nextPages === prev.pages) return prev;
-      return { ...prev, pages: nextPages };
-    });
-  }, []);
+  const movePage = useCallback(
+    (draggedId: string, targetId: string, position: TreeDropPosition) => {
+      commitWorkspace((prev) => {
+        const nextPages = reparentOrReorderPage(prev.pages, draggedId, targetId, position);
+        if (nextPages === prev.pages) return prev;
+        return { ...prev, pages: nextPages };
+      }, true);
+    },
+    [commitWorkspace]
+  );
 
-  const createPage = useCallback((opts: CreatePageOptions = {}): string => {
-    const now = Date.now();
-    const tpl = opts.templateId
-      ? WORKSPACE_TEMPLATES.find((t) => t.id === opts.templateId)
-      : undefined;
-    const kind = opts.kind ?? tpl?.kind ?? 'page';
-    const pageId = makeId('page');
+  const movePageStep = useCallback(
+    (pageId: string, direction: 'up' | 'down' | 'root') => {
+      commitWorkspace((prev) => {
+        const target = prev.pages[pageId];
+        if (!target || target.databaseId !== null || target.trashedAt !== null) return prev;
 
-    setWorkspace((prev) => {
-      const nextPages = { ...prev.pages };
-      const nextDatabases = { ...prev.databases };
-      const siblingCount = Object.values(prev.pages).filter(
-        (p) => p.parentId === (opts.parentId ?? null) && p.databaseId === null && p.trashedAt === null
-      ).length;
+        if (direction === 'root') {
+          const rootSiblings = Object.values(prev.pages)
+            .filter(
+              (p) => p.trashedAt === null && p.databaseId === null && p.parentId === null && p.id !== pageId
+            )
+            .sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
+          const lastRoot = rootSiblings[rootSiblings.length - 1];
+          if (!lastRoot) {
+            return {
+              ...prev,
+              pages: {
+                ...prev.pages,
+                [pageId]: { ...target, parentId: null, order: 0, updatedAt: Date.now() },
+              },
+            };
+          }
+          const nextPages = reparentOrReorderPage(prev.pages, pageId, lastRoot.id, 'after');
+          return nextPages === prev.pages ? prev : { ...prev, pages: nextPages };
+        }
 
-      let linkedDbId: string | undefined;
+        const siblings = Object.values(prev.pages)
+          .filter((p) => p.trashedAt === null && p.databaseId === null && p.parentId === target.parentId)
+          .sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
+        const idx = siblings.findIndex((p) => p.id === pageId);
+        if (idx === -1) return prev;
+        const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+        if (swapIdx < 0 || swapIdx >= siblings.length) return prev;
+        const anchor = siblings[swapIdx];
+        const nextPages = reparentOrReorderPage(
+          prev.pages,
+          pageId,
+          anchor.id,
+          direction === 'up' ? 'before' : 'after'
+        );
+        return nextPages === prev.pages ? prev : { ...prev, pages: nextPages };
+      }, true);
+    },
+    [commitWorkspace]
+  );
 
-      if (kind === 'database') {
-        const dbId = makeId('db');
-        linkedDbId = dbId;
-        const columns: DatabaseColumn[] = tpl?.databaseColumns
-          ? structuredClone(tpl.databaseColumns)
-          : [
-              { id: 'title', name: 'Name', type: 'title', width: 240 },
+  const renameWorkspace = useCallback(
+    (name: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      commitWorkspace((prev) => ({ ...prev, workspaceName: trimmed }), true);
+    },
+    [commitWorkspace]
+  );
+
+  const createPage = useCallback(
+    (opts: CreatePageOptions = {}): string => {
+      const now = Date.now();
+      const tpl = opts.template;
+      const kind = opts.kind ?? tpl?.kind ?? 'page';
+      const pageId = makeId('page');
+
+      commitWorkspace((prev) => {
+        const nextPages = { ...prev.pages };
+        const nextDatabases = { ...prev.databases };
+        const siblingCount = Object.values(prev.pages).filter(
+          (p) =>
+            p.parentId === (opts.parentId ?? null) && p.databaseId === null && p.trashedAt === null
+        ).length;
+
+        let linkedDbId: string | undefined;
+
+        if (kind === 'database') {
+          const dbId = makeId('db');
+          linkedDbId = dbId;
+          const columns: DatabaseColumn[] = tpl?.databaseColumns
+            ? structuredClone(tpl.databaseColumns)
+            : [
+                { id: 'title', name: 'Name', type: 'title', width: 240 },
+                {
+                  id: 'status',
+                  name: 'Status',
+                  type: 'status',
+                  width: 140,
+                  options: [
+                    { id: makeId('opt'), name: 'Not Started', color: 'gray' },
+                    { id: makeId('opt'), name: 'In Progress', color: 'blue' },
+                    { id: makeId('opt'), name: 'Done', color: 'green' },
+                  ],
+                },
+                {
+                  id: 'tags',
+                  name: 'Tags',
+                  type: 'multiSelect',
+                  width: 160,
+                  options: [
+                    { id: makeId('opt'), name: 'General', color: 'purple' },
+                    { id: makeId('opt'), name: 'Priority', color: 'orange' },
+                  ],
+                },
+                { id: 'due', name: 'Date', type: 'date', width: 130 },
+                { id: 'done', name: 'Done', type: 'checkbox', width: 85 },
+              ];
+
+          const statusCol = columns.find((c) => c.type === 'status' || c.type === 'select');
+          const rowIds: string[] = [];
+          const samples = tpl?.sampleRows ?? [
+            { title: 'First Item', icon: '📄', dbValues: { status: 'Not Started', done: false } },
+            { title: 'Second Item', icon: '📄', dbValues: { status: 'In Progress', done: false } },
+          ];
+
+          samples.forEach((sample, idx) => {
+            const rowId = makeId('row');
+            rowIds.push(rowId);
+            nextPages[rowId] = {
+              id: rowId,
+              parentId: pageId,
+              databaseId: dbId,
+              kind: 'page',
+              title: sample.title,
+              icon: sample.icon,
+              cover: null,
+              favorite: false,
+              locked: false,
+              fontStyle: 'default',
+              smallText: false,
+              fullWidth: false,
+              pageProperties: [],
+              dbValues: structuredClone(sample.dbValues),
+              content: { type: 'doc', content: [{ type: 'paragraph' }] },
+              trashedAt: null,
+              createdAt: now + idx,
+              updatedAt: now + idx,
+              order: idx,
+            };
+          });
+
+          const tableViewId = makeId('view');
+          const boardViewId = makeId('view');
+          const galleryViewId = makeId('view');
+
+          nextDatabases[dbId] = {
+            id: dbId,
+            title: opts.title ?? tpl?.name ?? 'Untitled Database',
+            columns,
+            views: [
               {
-                id: 'status',
-                name: 'Status',
-                type: 'status',
-                width: 140,
-                options: [
-                  { id: makeId('opt'), name: 'Not Started', color: 'gray' },
-                  { id: makeId('opt'), name: 'In Progress', color: 'blue' },
-                  { id: makeId('opt'), name: 'Done', color: 'green' },
-                ],
+                id: tableViewId,
+                name: 'Table',
+                type: 'table',
+                filters: [],
+                sorts: [],
+                visiblePropertyIds: columns.map((c) => c.id),
+                aggregations: { title: 'count' },
               },
               {
-                id: 'tags',
-                name: 'Tags',
-                type: 'multiSelect',
-                width: 160,
-                options: [
-                  { id: makeId('opt'), name: 'General', color: 'purple' },
-                  { id: makeId('opt'), name: 'Priority', color: 'orange' },
-                ],
+                id: boardViewId,
+                name: 'Board',
+                type: 'board',
+                filters: [],
+                sorts: [],
+                groupByColumnId: statusCol?.id,
+                visiblePropertyIds: columns
+                  .filter((c) => c.id !== 'title' && c.id !== statusCol?.id)
+                  .slice(0, 3)
+                  .map((c) => c.id),
               },
-              { id: 'due', name: 'Date', type: 'date', width: 130 },
-              { id: 'done', name: 'Done', type: 'checkbox', width: 85 },
-            ];
-
-        const statusCol = columns.find((c) => c.type === 'status' || c.type === 'select');
-        const rowIds: string[] = [];
-        const samples = tpl?.sampleRows ?? [
-          { title: 'First Item', icon: '📄', dbValues: { status: 'Not Started', done: false } },
-          { title: 'Second Item', icon: '📄', dbValues: { status: 'In Progress', done: false } },
-        ];
-
-        samples.forEach((sample, idx) => {
-          const rowId = makeId('row');
-          rowIds.push(rowId);
-          nextPages[rowId] = {
-            id: rowId,
-            parentId: pageId,
-            databaseId: dbId,
-            kind: 'page',
-            title: sample.title,
-            icon: sample.icon,
-            cover: null,
-            favorite: false,
-            locked: false,
-            fontStyle: 'default',
-            smallText: false,
-            fullWidth: false,
-            pageProperties: [],
-            dbValues: { ...sample.dbValues },
-            content: { type: 'doc', content: [{ type: 'paragraph' }] },
-            trashedAt: null,
-            createdAt: now + idx,
-            updatedAt: now + idx,
-            order: idx,
+              {
+                id: galleryViewId,
+                name: 'Gallery',
+                type: 'gallery',
+                filters: [],
+                sorts: [],
+                visiblePropertyIds: columns
+                  .filter((c) => c.id !== 'title')
+                  .slice(0, 3)
+                  .map((c) => c.id),
+                cardCover: 'cover',
+              },
+            ],
+            activeViewId: tableViewId,
+            rowIds,
           };
-        });
+        }
 
-        const tableViewId = makeId('view');
-        const boardViewId = makeId('view');
-        const galleryViewId = makeId('view');
-
-        nextDatabases[dbId] = {
-          id: dbId,
-          title: opts.title ?? tpl?.name ?? 'Untitled Database',
-          columns,
-          views: [
-            {
-              id: tableViewId,
-              name: 'Table',
-              type: 'table',
-              filters: [],
-              sorts: [],
-              visiblePropertyIds: columns.map((c) => c.id),
-              aggregations: { title: 'count' },
-            },
-            {
-              id: boardViewId,
-              name: 'Board',
-              type: 'board',
-              filters: [],
-              sorts: [],
-              groupByColumnId: statusCol?.id,
-              visiblePropertyIds: columns.filter((c) => c.id !== 'title' && c.id !== statusCol?.id).slice(0, 3).map((c) => c.id),
-            },
-            {
-              id: galleryViewId,
-              name: 'Gallery',
-              type: 'gallery',
-              filters: [],
-              sorts: [],
-              visiblePropertyIds: columns.filter((c) => c.id !== 'title').slice(0, 3).map((c) => c.id),
-              cardCover: 'cover',
-            },
-          ],
-          activeViewId: tableViewId,
-          rowIds,
+        nextPages[pageId] = {
+          id: pageId,
+          parentId: opts.parentId ?? null,
+          databaseId: null,
+          kind,
+          title: opts.title ?? tpl?.name ?? (kind === 'database' ? 'Untitled Database' : 'Untitled'),
+          icon: opts.icon ?? tpl?.icon ?? (kind === 'database' ? '🗂️' : ''),
+          cover: tpl?.cover ? structuredClone(tpl.cover) : null,
+          favorite: false,
+          locked: false,
+          fontStyle: tpl?.fontStyle ?? 'default',
+          smallText: false,
+          fullWidth: kind === 'database',
+          pageProperties: tpl?.pageProperties ? structuredClone(tpl.pageProperties) : [],
+          dbValues: linkedDbId ? { _linkedDatabaseId: linkedDbId } : {},
+          content: tpl?.content
+            ? structuredClone(tpl.content)
+            : { type: 'doc', content: [{ type: 'paragraph' }] },
+          trashedAt: null,
+          createdAt: now,
+          updatedAt: now,
+          order: siblingCount,
         };
+
+        return {
+          ...prev,
+          pages: nextPages,
+          databases: nextDatabases,
+          activePageId: opts.selectAfter === false ? prev.activePageId : pageId,
+        };
+      });
+
+      if (opts.selectAfter !== false) {
+        setSidePeekPageId(null);
+        pushNavHistory(pageId);
       }
 
-      nextPages[pageId] = {
-        id: pageId,
-        parentId: opts.parentId ?? null,
-        databaseId: null,
-        kind,
-        title: opts.title ?? tpl?.name ?? (kind === 'database' ? 'Untitled Database' : 'Untitled'),
-        icon: opts.icon ?? tpl?.icon ?? (kind === 'database' ? '🗂️' : ''),
-        cover: tpl?.cover ? structuredClone(tpl.cover) : null,
-        favorite: false,
-        locked: false,
-        fontStyle: tpl?.fontStyle ?? 'default',
-        smallText: false,
-        fullWidth: kind === 'database',
-        pageProperties: tpl?.pageProperties ? structuredClone(tpl.pageProperties) : [],
-        dbValues: linkedDbId ? { _linkedDatabaseId: linkedDbId } : {},
-        content: tpl?.content
-          ? structuredClone(tpl.content)
-          : { type: 'doc', content: [{ type: 'paragraph' }] },
-        trashedAt: null,
-        createdAt: now,
-        updatedAt: now,
-        order: siblingCount,
-      };
-
-      return {
-        ...prev,
-        pages: nextPages,
-        databases: nextDatabases,
-        activePageId: opts.selectAfter === false ? prev.activePageId : pageId,
-      };
-    });
-
-    if (opts.selectAfter !== false) {
-      setSidePeekPageId(null);
-      setNavHistory((prev) => {
-        const next = [...prev.slice(0, navIndex + 1), pageId].slice(-60);
-        setNavIndex(next.length - 1);
-        return next;
-      });
-    }
-
-    return pageId;
-  }, [navIndex]);
+      return pageId;
+    },
+    [commitWorkspace, pushNavHistory]
+  );
 
   const createInlineDatabase = useCallback((hostPageId: string, title = 'Inline Database'): string => {
     const now = Date.now();
@@ -577,7 +894,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       rowIds: [row1Id, row2Id],
     };
 
-    setWorkspace((prev) => ({
+    commitWorkspace((prev) => ({
       ...prev,
       databases: { ...prev.databases, [dbId]: schema },
       pages: {
@@ -628,161 +945,474 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }));
 
     return dbId;
-  }, []);
+  }, [commitWorkspace]);
 
-  const updatePage = useCallback((pageId: string, patch: Partial<PageRecord>) => {
-    setWorkspace((prev) => {
-      const existing = prev.pages[pageId];
-      if (!existing) return prev;
-      const updated: PageRecord = {
-        ...existing,
-        ...patch,
-        updatedAt: Date.now(),
-      };
-      const nextDatabases = { ...prev.databases };
-      // Keep full-page database title synced with page title
-      const linkedDbId = existing.dbValues._linkedDatabaseId;
-      if (typeof linkedDbId === 'string' && patch.title !== undefined && nextDatabases[linkedDbId]) {
-        nextDatabases[linkedDbId] = {
-          ...nextDatabases[linkedDbId],
-          title: patch.title || 'Untitled Database',
+  const undoWorkspace = useCallback(() => {
+    const stack = undoStackRef.current;
+    if (stack.length === 0) return;
+    const prevState = stack.pop()!;
+    redoStackRef.current.push(latestWorkspaceRef.current);
+    latestWorkspaceRef.current = prevState;
+    setWorkspace(prevState);
+    setWorkspaceResetEpoch((e) => e + 1);
+    setHistoryFlags({
+      canUndo: undoStackRef.current.length > 0,
+      canRedo: redoStackRef.current.length > 0,
+    });
+    showToast('Undid last action');
+  }, [showToast]);
+
+  const redoWorkspace = useCallback(() => {
+    const stack = redoStackRef.current;
+    if (stack.length === 0) return;
+    const nextState = stack.pop()!;
+    undoStackRef.current.push(latestWorkspaceRef.current);
+    latestWorkspaceRef.current = nextState;
+    setWorkspace(nextState);
+    setWorkspaceResetEpoch((e) => e + 1);
+    setHistoryFlags({
+      canUndo: undoStackRef.current.length > 0,
+      canRedo: redoStackRef.current.length > 0,
+    });
+    showToast('Redid action');
+  }, [showToast]);
+
+  const updatePage = useCallback(
+    (pageId: string, patch: Partial<PageRecord>) => {
+      const recordUndo = DISCRETE_PAGE_UNDO_KEYS.some((k) => k in patch);
+      commitWorkspace((prev) => {
+        const existing = prev.pages[pageId];
+        if (!existing) return prev;
+        const updated: PageRecord = {
+          ...existing,
+          ...patch,
+          updatedAt: Date.now(),
         };
-      }
-      return {
-        ...prev,
-        pages: { ...prev.pages, [pageId]: updated },
-        databases: nextDatabases,
-      };
-    });
-  }, []);
+        let nextPages: Record<string, PageRecord> = { ...prev.pages, [pageId]: updated };
+        let nextDatabases = prev.databases;
 
-  const duplicatePage = useCallback((pageId: string): string | null => {
-    const src = latestWorkspaceRef.current.pages[pageId];
-    if (!src) return null;
-    const copyId = makeId('page');
-    const now = Date.now();
-    setWorkspace((prev) => {
-      const original = prev.pages[pageId];
-      if (!original) return prev;
-      const copy: PageRecord = {
-        ...structuredClone(original),
-        id: copyId,
-        title: `${original.title || 'Untitled'} (Copy)`,
-        favorite: false,
-        locked: false,
-        createdAt: now,
-        updatedAt: now,
-        order: original.order + 1,
-      };
-      return {
-        ...prev,
-        pages: { ...prev.pages, [copyId]: copy },
-        activePageId: copyId,
-      };
-    });
-    showToast('Page duplicated');
-    return copyId;
-  }, [showToast]);
-
-  const trashPage = useCallback((pageId: string) => {
-    const now = Date.now();
-    setWorkspace((prev) => {
-      const target = prev.pages[pageId];
-      if (!target) return prev;
-
-      const descendants = collectDescendantIds(prev.pages, pageId);
-      const toTrash = new Set([pageId, ...descendants]);
-      const nextPages = { ...prev.pages };
-      for (const id of toTrash) {
-        if (nextPages[id]) {
-          nextPages[id] = { ...nextPages[id], trashedAt: now, favorite: false };
-        }
-      }
-
-      let nextActive = prev.activePageId;
-      if (toTrash.has(prev.activePageId)) {
-        const remaining = Object.values(nextPages).find(
-          (p) => p.trashedAt === null && p.databaseId === null
-        );
-        nextActive = remaining ? remaining.id : '';
-      }
-
-      return { ...prev, pages: nextPages, activePageId: nextActive };
-    });
-
-    if (sidePeekPageId === pageId) {
-      setSidePeekPageId(null);
-    }
-    showToast('Moved to Trash');
-  }, [sidePeekPageId, showToast]);
-
-  const restorePage = useCallback((pageId: string) => {
-    setWorkspace((prev) => {
-      const target = prev.pages[pageId];
-      if (!target) return prev;
-      const descendants = collectDescendantIds(prev.pages, pageId);
-      const nextPages = { ...prev.pages };
-      for (const id of [pageId, ...descendants]) {
-        if (nextPages[id]) {
-          nextPages[id] = { ...nextPages[id], trashedAt: null };
-        }
-      }
-      // If parent is still trashed, detach to root
-      if (target.parentId && nextPages[target.parentId]?.trashedAt !== null) {
-        nextPages[pageId] = { ...nextPages[pageId], parentId: null };
-      }
-      return { ...prev, pages: nextPages, activePageId: pageId };
-    });
-    showToast('Page restored');
-  }, [showToast]);
-
-  const deletePagePermanently = useCallback((pageId: string) => {
-    setWorkspace((prev) => {
-      const descendants = collectDescendantIds(prev.pages, pageId);
-      const toRemove = new Set([pageId, ...descendants]);
-      const nextPages = { ...prev.pages };
-      const nextDbs = { ...prev.databases };
-
-      for (const id of toRemove) {
-        const p = nextPages[id];
-        if (p?.databaseId && nextDbs[p.databaseId]) {
-          nextDbs[p.databaseId] = {
-            ...nextDbs[p.databaseId],
-            rowIds: nextDbs[p.databaseId].rowIds.filter((r) => r !== id),
+        const linkedDbId = existing.dbValues._linkedDatabaseId;
+        if (typeof linkedDbId === 'string' && patch.title !== undefined && nextDatabases[linkedDbId]) {
+          nextDatabases = {
+            ...nextDatabases,
+            [linkedDbId]: {
+              ...nextDatabases[linkedDbId],
+              title: patch.title || 'Untitled Database',
+            },
           };
         }
-        delete nextPages[id];
+
+        // Keep [[wikilink]] titles synchronized when a page is renamed
+        if (patch.title !== undefined && patch.title !== existing.title) {
+          const nextTitle = patch.title || 'Untitled';
+          for (const [id, candidate] of Object.entries(nextPages)) {
+            if (id === pageId) continue;
+            const updatedDoc = updateWikilinkTitlesInDoc(candidate.content, pageId, nextTitle);
+            if (updatedDoc !== candidate.content) {
+              nextPages[id] = { ...candidate, content: updatedDoc };
+            }
+          }
+        }
+
+        return {
+          ...prev,
+          pages: nextPages,
+          databases: nextDatabases,
+        };
+      }, recordUndo);
+    },
+    [commitWorkspace]
+  );
+
+  const duplicatePage = useCallback(
+    (pageId: string, opts?: { selectAfter?: boolean }): string | null => {
+      const src = latestWorkspaceRef.current.pages[pageId];
+      if (!src) return null;
+      const copyId = src.databaseId ? makeId('row') : makeId('page');
+      const now = Date.now();
+      commitWorkspace((prev) => {
+        const original = prev.pages[pageId];
+        if (!original) return prev;
+
+        const nextPages = { ...prev.pages };
+        const nextDatabases = { ...prev.databases };
+
+        const cloneDatabaseSchemaAndRows = (
+          sourceDbId: string,
+          newParentId: string
+        ): string | null => {
+          const srcDb = prev.databases[sourceDbId];
+          if (!srcDb) return null;
+          const newDbId = makeId('db');
+          const newRowIds: string[] = [];
+
+          srcDb.rowIds.forEach((oldRowId, idx) => {
+            const oldRow = prev.pages[oldRowId];
+            if (!oldRow || oldRow.trashedAt !== null) return;
+            const newRowId = makeId('row');
+            newRowIds.push(newRowId);
+            nextPages[newRowId] = {
+              ...structuredClone(oldRow),
+              id: newRowId,
+              parentId: newParentId,
+              databaseId: newDbId,
+              createdAt: now + idx,
+              updatedAt: now + idx,
+            };
+          });
+
+          nextDatabases[newDbId] = {
+            ...structuredClone(srcDb),
+            id: newDbId,
+            title:
+              original.kind === 'database'
+                ? `${original.title || 'Untitled Database'} (Copy)`
+                : srcDb.title,
+            rowIds: newRowIds,
+          };
+          return newDbId;
+        };
+
+        const copy: PageRecord = {
+          ...structuredClone(original),
+          id: copyId,
+          title: `${original.title || 'Untitled'} (Copy)`,
+          favorite: false,
+          locked: false,
+          createdAt: now,
+          updatedAt: now,
+          order: original.order + 1,
+        };
+
+        const linkedDbId = original.dbValues._linkedDatabaseId;
+        if (typeof linkedDbId === 'string' && nextDatabases[linkedDbId]) {
+          const clonedDbId = cloneDatabaseSchemaAndRows(linkedDbId, copyId);
+          if (clonedDbId) {
+            copy.dbValues = { ...copy.dbValues, _linkedDatabaseId: clonedDbId };
+          }
+        }
+
+        const inlineDbIds = collectInlineDbIdsFromDoc(copy.content);
+        if (inlineDbIds.size > 0) {
+          const idMap = new Map<string, string>();
+          for (const oldDbId of inlineDbIds) {
+            const clonedDbId = cloneDatabaseSchemaAndRows(oldDbId, copyId);
+            if (clonedDbId) idMap.set(oldDbId, clonedDbId);
+          }
+          if (idMap.size > 0) {
+            copy.content = remapInlineDbIdsInDoc(copy.content, idMap);
+          }
+        }
+
+        if (original.databaseId && nextDatabases[original.databaseId]) {
+          const targetDb = nextDatabases[original.databaseId];
+          const nextRowIds = [...targetDb.rowIds];
+          const origRowIdx = nextRowIds.indexOf(pageId);
+          nextRowIds.splice(origRowIdx === -1 ? nextRowIds.length : origRowIdx + 1, 0, copyId);
+          nextDatabases[original.databaseId] = { ...targetDb, rowIds: nextRowIds };
+          nextPages[copyId] = copy;
+          nextRowIds.forEach((rid, idx) => {
+            if (nextPages[rid]) nextPages[rid] = { ...nextPages[rid], order: idx };
+          });
+        } else {
+          const siblings = Object.values(nextPages)
+            .filter(
+              (p) =>
+                p.trashedAt === null &&
+                p.databaseId === null &&
+                p.parentId === original.parentId &&
+                p.id !== pageId
+            )
+            .sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
+          const origIdx = siblings.findIndex((s) => s.order > original.order);
+          const insertAt = origIdx === -1 ? siblings.length : origIdx;
+          const ordered = [...siblings];
+          ordered.splice(insertAt, 0, original, copy);
+          ordered.forEach((p, idx) => {
+            nextPages[p.id] = { ...(p.id === copyId ? copy : nextPages[p.id]), order: idx };
+          });
+        }
+
+        const shouldSelect = opts?.selectAfter ?? !original.databaseId;
+        return {
+          ...prev,
+          pages: nextPages,
+          databases: nextDatabases,
+          activePageId: shouldSelect ? copyId : prev.activePageId,
+        };
+      }, true);
+
+      if (opts?.selectAfter ?? !src.databaseId) {
+        setSidePeekPageId(null);
+        pushNavHistory(copyId);
+      } else if (src.databaseId && sidePeekRef.current === pageId) {
+        setSidePeekPageId(copyId);
       }
-      return { ...prev, pages: nextPages, databases: nextDbs };
-    });
-    showToast('Deleted permanently');
-  }, [showToast]);
+      showToast(src.databaseId ? 'Row duplicated' : 'Page duplicated');
+      return copyId;
+    },
+    [commitWorkspace, pushNavHistory, showToast]
+  );
+
+  const trashPages = useCallback(
+    (pageIds: string[]) => {
+      if (pageIds.length === 0) return;
+      const now = Date.now();
+      const trashedSet = new Set<string>();
+      let fallbackActive = '';
+      let activeChanged = false;
+
+      commitWorkspace((prev) => {
+        const toTrash = new Set<string>();
+        let ownerFallbackId = '';
+        for (const pageId of pageIds) {
+          const target = prev.pages[pageId];
+          if (!target || target.trashedAt !== null) continue;
+          toTrash.add(pageId);
+          for (const d of collectDescendantIds(prev.pages, pageId)) {
+            toTrash.add(d);
+          }
+          if (!ownerFallbackId && target.databaseId) {
+            const owner = Object.values(prev.pages).find(
+              (p) => p.dbValues._linkedDatabaseId === target.databaseId && p.trashedAt === null
+            );
+            if (owner) ownerFallbackId = owner.id;
+          }
+        }
+        if (toTrash.size === 0) return prev;
+        for (const id of toTrash) trashedSet.add(id);
+
+        const nextPages = { ...prev.pages };
+        for (const id of toTrash) {
+          if (nextPages[id]) {
+            nextPages[id] = { ...nextPages[id], trashedAt: now, favorite: false };
+          }
+        }
+
+        let nextActive = prev.activePageId;
+        if (toTrash.has(prev.activePageId)) {
+          const ownerPage =
+            ownerFallbackId && !toTrash.has(ownerFallbackId) ? nextPages[ownerFallbackId] : undefined;
+          const remaining =
+            ownerPage ??
+            Object.values(nextPages).find((p) => p.trashedAt === null && p.databaseId === null);
+          nextActive = remaining ? remaining.id : '';
+          fallbackActive = nextActive;
+          activeChanged = true;
+        }
+
+        return { ...prev, pages: nextPages, activePageId: nextActive };
+      }, true);
+
+      if (trashedSet.size === 0) return;
+      if (sidePeekRef.current && trashedSet.has(sidePeekRef.current)) {
+        setSidePeekPageId(null);
+      }
+      if (activeChanged && fallbackActive) {
+        pushNavHistory(fallbackActive);
+      }
+      showToast(
+        trashedSet.size > 1 ? `Moved ${trashedSet.size} items to Trash` : 'Moved to Trash',
+        { label: 'Undo', onClick: undoWorkspace }
+      );
+    },
+    [commitWorkspace, pushNavHistory, showToast, undoWorkspace]
+  );
+
+  const trashPage = useCallback(
+    (pageId: string) => {
+      trashPages([pageId]);
+    },
+    [trashPages]
+  );
+
+  const restorePage = useCallback(
+    (pageId: string) => {
+      let restoredTargetDbRow = false;
+      commitWorkspace((prev) => {
+        const target = prev.pages[pageId];
+        if (!target) return prev;
+        const targetTrashTime = target.trashedAt ?? 0;
+        const descendants = collectDescendantIds(prev.pages, pageId);
+        const nextPages = { ...prev.pages };
+        for (const id of [pageId, ...descendants]) {
+          const item = nextPages[id];
+          if (!item) continue;
+          // Restore target unconditionally, but skip descendants trashed in an earlier separate action
+          if (id === pageId || (item.trashedAt !== null && item.trashedAt >= targetTrashTime - 1000)) {
+            nextPages[id] = { ...item, trashedAt: null };
+          }
+        }
+
+        // Detach cleanly to root if parent is trashed or deleted
+        const parentDeletedOrTrashed =
+          target.parentId !== null &&
+          (!nextPages[target.parentId] || nextPages[target.parentId].trashedAt !== null);
+
+        if (target.databaseId) {
+          const ownerDb = prev.databases[target.databaseId];
+          const dbHost = Object.values(nextPages).find(
+            (p) => p.dbValues._linkedDatabaseId === target.databaseId
+          );
+          if (!ownerDb || (dbHost && dbHost.trashedAt !== null)) {
+            nextPages[pageId] = {
+              ...nextPages[pageId],
+              parentId: null,
+              databaseId: null,
+            };
+          } else {
+            restoredTargetDbRow = true;
+          }
+        } else if (parentDeletedOrTrashed) {
+          nextPages[pageId] = { ...nextPages[pageId], parentId: null };
+        }
+
+        return {
+          ...prev,
+          pages: nextPages,
+          activePageId: restoredTargetDbRow ? prev.activePageId : pageId,
+        };
+      }, true);
+      if (restoredTargetDbRow) {
+        setSidePeekPageId(pageId);
+      } else {
+        pushNavHistory(pageId);
+      }
+      showToast('Page restored');
+    },
+    [commitWorkspace, pushNavHistory, showToast]
+  );
+
+  const deletePagePermanently = useCallback(
+    (pageId: string) => {
+      const removedSet = new Set<string>();
+      const nextSnapshot = commitWorkspace((prev) => {
+        const descendants = collectDescendantIds(prev.pages, pageId);
+        const toRemove = new Set([pageId, ...descendants]);
+        const nextPages = { ...prev.pages };
+        const nextDbs = { ...prev.databases };
+
+        for (const id of toRemove) {
+          const p = nextPages[id];
+          if (!p) continue;
+          removedSet.add(id);
+          if (p.databaseId && nextDbs[p.databaseId]) {
+            nextDbs[p.databaseId] = {
+              ...nextDbs[p.databaseId],
+              rowIds: nextDbs[p.databaseId].rowIds.filter((r) => r !== id),
+            };
+          }
+          const linkedDbId = p.dbValues._linkedDatabaseId;
+          if (typeof linkedDbId === 'string' && nextDbs[linkedDbId]) {
+            delete nextDbs[linkedDbId];
+          }
+          for (const inlineDbId of collectInlineDbIdsFromDoc(p.content)) {
+            delete nextDbs[inlineDbId];
+          }
+          delete nextPages[id];
+        }
+        return { ...prev, pages: nextPages, databases: nextDbs };
+      });
+      if (sidePeekRef.current && removedSet.has(sidePeekRef.current)) {
+        setSidePeekPageId(null);
+      }
+      void pruneUnusedAssets(nextSnapshot);
+      showToast('Deleted permanently');
+    },
+    [commitWorkspace, showToast]
+  );
 
   const emptyTrash = useCallback(() => {
-    setWorkspace((prev) => {
+    const removedSet = new Set<string>();
+    const nextSnapshot = commitWorkspace((prev) => {
       const nextPages = { ...prev.pages };
       const nextDbs = { ...prev.databases };
       for (const [id, page] of Object.entries(nextPages)) {
         if (page.trashedAt !== null) {
+          removedSet.add(id);
           if (page.databaseId && nextDbs[page.databaseId]) {
             nextDbs[page.databaseId] = {
               ...nextDbs[page.databaseId],
               rowIds: nextDbs[page.databaseId].rowIds.filter((r) => r !== id),
             };
           }
+          const linkedDbId = page.dbValues._linkedDatabaseId;
+          if (typeof linkedDbId === 'string' && nextDbs[linkedDbId]) {
+            delete nextDbs[linkedDbId];
+          }
+          for (const inlineDbId of collectInlineDbIdsFromDoc(page.content)) {
+            delete nextDbs[inlineDbId];
+          }
           delete nextPages[id];
         }
       }
       return { ...prev, pages: nextPages, databases: nextDbs };
     });
+    if (sidePeekRef.current && removedSet.has(sidePeekRef.current)) {
+      setSidePeekPageId(null);
+    }
+    void pruneUnusedAssets(nextSnapshot);
     showToast('Trash emptied');
-  }, [showToast]);
+  }, [commitWorkspace, showToast]);
+
+  const updateDatabaseSchema = useCallback(
+    (databaseId: string, patch: Partial<DatabaseSchema>) => {
+      commitWorkspace((prev) => {
+        const db = prev.databases[databaseId];
+        if (!db) return prev;
+        return {
+          ...prev,
+          databases: {
+            ...prev.databases,
+            [databaseId]: { ...db, ...patch },
+          },
+        };
+      });
+    },
+    [commitWorkspace]
+  );
+
+  const reorderDatabaseRow = useCallback(
+    (
+      databaseId: string,
+      draggedRowId: string,
+      targetRowId: string,
+      position: 'before' | 'after'
+    ) => {
+      if (draggedRowId === targetRowId) return;
+      commitWorkspace((prev) => {
+        const db = prev.databases[databaseId];
+        if (!db) return prev;
+        const filtered = db.rowIds.filter((id) => id !== draggedRowId);
+        const targetIdx = filtered.indexOf(targetRowId);
+        if (targetIdx === -1) return prev;
+        const insertIdx = position === 'before' ? targetIdx : targetIdx + 1;
+        filtered.splice(insertIdx, 0, draggedRowId);
+
+        const nextPages = { ...prev.pages };
+        filtered.forEach((id, idx) => {
+          if (nextPages[id]) {
+            nextPages[id] = { ...nextPages[id], order: idx };
+          }
+        });
+        return {
+          ...prev,
+          pages: nextPages,
+          databases: {
+            ...prev.databases,
+            [databaseId]: { ...db, rowIds: filtered },
+          },
+        };
+      }, true);
+    },
+    [commitWorkspace]
+  );
 
   const addDatabaseRow = useCallback(
     (databaseId: string, initialValues: Record<string, PropertyValue> = {}, title = 'Untitled'): string => {
       const rowId = makeId('row');
       const now = Date.now();
-      setWorkspace((prev) => {
+      commitWorkspace((prev) => {
         const db = prev.databases[databaseId];
         if (!db) return prev;
         const ownerPage = Object.values(prev.pages).find(
@@ -817,15 +1447,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             [databaseId]: { ...db, rowIds: [...db.rowIds, rowId] },
           },
         };
-      });
+      }, true);
       return rowId;
     },
-    []
+    [commitWorkspace]
   );
 
   const updateDatabaseRowValue = useCallback(
     (rowId: string, columnId: string, value: PropertyValue) => {
-      setWorkspace((prev) => {
+      const recordUndo = typeof value === 'boolean' || Array.isArray(value);
+      commitWorkspace((prev) => {
         const row = prev.pages[rowId];
         if (!row) return prev;
         if (columnId === 'title') {
@@ -848,9 +1479,39 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             },
           },
         };
-      });
+      }, recordUndo);
     },
-    []
+    [commitWorkspace]
+  );
+
+  const updateDatabaseRowValues = useCallback(
+    (
+      updates: Array<{ rowId: string; columnId: string; value: PropertyValue }>,
+      recordUndo = true
+    ) => {
+      if (updates.length === 0) return;
+      const now = Date.now();
+      commitWorkspace((prev) => {
+        let changed = false;
+        const nextPages = { ...prev.pages };
+        for (const u of updates) {
+          const row = nextPages[u.rowId];
+          if (!row) continue;
+          changed = true;
+          if (u.columnId === 'title') {
+            nextPages[u.rowId] = { ...row, title: String(u.value ?? ''), updatedAt: now };
+          } else {
+            nextPages[u.rowId] = {
+              ...row,
+              dbValues: { ...row.dbValues, [u.columnId]: u.value },
+              updatedAt: now,
+            };
+          }
+        }
+        return changed ? { ...prev, pages: nextPages } : prev;
+      }, recordUndo);
+    },
+    [commitWorkspace]
   );
 
   const addDatabaseColumn = useCallback(
@@ -860,7 +1521,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         id: colId,
         name: name.trim() || 'Property',
         type,
-        width: type === 'checkbox' ? 90 : type === 'number' ? 110 : 145,
+        width: type === 'checkbox' ? 90 : type === 'number' ? 110 : type === 'createdTime' || type === 'lastEditedTime' ? 160 : 145,
         options:
           type === 'select' || type === 'multiSelect' || type === 'status'
             ? [
@@ -870,7 +1531,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             : undefined,
       };
 
-      setWorkspace((prev) => {
+      commitWorkspace((prev) => {
         const db = prev.databases[databaseId];
         if (!db) return prev;
         return {
@@ -887,15 +1548,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             },
           },
         };
-      });
+      }, true);
       return colId;
     },
-    []
+    [commitWorkspace]
   );
 
   const updateDatabaseColumn = useCallback(
     (databaseId: string, columnId: string, patch: Partial<DatabaseColumn>) => {
-      setWorkspace((prev) => {
+      commitWorkspace((prev) => {
         const db = prev.databases[databaseId];
         if (!db) return prev;
         return {
@@ -910,41 +1571,55 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
       });
     },
-    []
+    [commitWorkspace]
   );
 
-  const deleteDatabaseColumn = useCallback((databaseId: string, columnId: string) => {
-    setWorkspace((prev) => {
-      const db = prev.databases[databaseId];
-      if (!db || columnId === 'title') return prev;
-      return {
-        ...prev,
-        databases: {
-          ...prev.databases,
-          [databaseId]: {
-            ...db,
-            columns: db.columns.filter((c) => c.id !== columnId),
-            views: db.views.map((v) => ({
-              ...v,
-              visiblePropertyIds: v.visiblePropertyIds.filter((id) => id !== columnId),
-              filters: v.filters.filter((f) => f.columnId !== columnId),
-              sorts: v.sorts.filter((s) => s.columnId !== columnId),
-            })),
+  const deleteDatabaseColumn = useCallback(
+    (databaseId: string, columnId: string) => {
+      commitWorkspace((prev) => {
+        const db = prev.databases[databaseId];
+        if (!db || columnId === 'title') return prev;
+        return {
+          ...prev,
+          databases: {
+            ...prev.databases,
+            [databaseId]: {
+              ...db,
+              columns: db.columns.filter((c) => c.id !== columnId),
+              views: db.views.map((v) => ({
+                ...v,
+                visiblePropertyIds: v.visiblePropertyIds.filter((id) => id !== columnId),
+                filters: v.filters.filter((f) => f.columnId !== columnId),
+                sorts: v.sorts.filter((s) => s.columnId !== columnId),
+              })),
+            },
           },
-        },
-      };
-    });
-  }, []);
+        };
+      }, true);
+      showToast('Property removed', { label: 'Undo', onClick: undoWorkspace });
+    },
+    [commitWorkspace, showToast, undoWorkspace]
+  );
 
   const addDatabaseView = useCallback(
     (databaseId: string, type: DatabaseViewType, name?: string): string => {
       const viewId = makeId('view');
-      setWorkspace((prev) => {
+      commitWorkspace((prev) => {
         const db = prev.databases[databaseId];
         if (!db) return prev;
         const groupCol = db.columns.find((c) => c.type === 'status' || c.type === 'select');
+        const dateCol = db.columns.find((c) => c.type === 'date');
         const defaultName =
-          name || (type === 'table' ? 'Table' : type === 'board' ? 'Board' : 'Gallery');
+          name ||
+          (type === 'table'
+            ? 'Table'
+            : type === 'board'
+            ? 'Board'
+            : type === 'gallery'
+            ? 'Gallery'
+            : type === 'list'
+            ? 'List'
+            : 'Calendar');
         const newView: DatabaseView = {
           id: viewId,
           name: defaultName,
@@ -952,6 +1627,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           filters: [],
           sorts: [],
           groupByColumnId: type === 'board' ? groupCol?.id : undefined,
+          dateColumnId: type === 'calendar' ? dateCol?.id : undefined,
           visiblePropertyIds:
             type === 'table'
               ? db.columns.map((c) => c.id)
@@ -973,12 +1649,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       });
       return viewId;
     },
-    []
+    [commitWorkspace]
   );
 
   const updateDatabaseView = useCallback(
     (databaseId: string, viewId: string, patch: Partial<DatabaseView>) => {
-      setWorkspace((prev) => {
+      commitWorkspace((prev) => {
         const db = prev.databases[databaseId];
         if (!db) return prev;
         return {
@@ -993,58 +1669,74 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
       });
     },
-    []
+    [commitWorkspace]
   );
 
-  const deleteDatabaseView = useCallback((databaseId: string, viewId: string) => {
-    setWorkspace((prev) => {
-      const db = prev.databases[databaseId];
-      if (!db || db.views.length <= 1) return prev;
-      const nextViews = db.views.filter((v) => v.id !== viewId);
-      const nextActive = db.activeViewId === viewId ? nextViews[0].id : db.activeViewId;
-      return {
-        ...prev,
-        databases: {
-          ...prev.databases,
-          [databaseId]: { ...db, views: nextViews, activeViewId: nextActive },
-        },
-      };
-    });
-  }, []);
+  const deleteDatabaseView = useCallback(
+    (databaseId: string, viewId: string) => {
+      commitWorkspace((prev) => {
+        const db = prev.databases[databaseId];
+        if (!db || db.views.length <= 1) return prev;
+        const nextViews = db.views.filter((v) => v.id !== viewId);
+        const nextActive = db.activeViewId === viewId ? nextViews[0].id : db.activeViewId;
+        return {
+          ...prev,
+          databases: {
+            ...prev.databases,
+            [databaseId]: { ...db, views: nextViews, activeViewId: nextActive },
+          },
+        };
+      }, true);
+      showToast('View removed', { label: 'Undo', onClick: undoWorkspace });
+    },
+    [commitWorkspace, showToast, undoWorkspace]
+  );
 
-  const setActiveDatabaseView = useCallback((databaseId: string, viewId: string) => {
-    setWorkspace((prev) => {
-      const db = prev.databases[databaseId];
-      if (!db) return prev;
-      return {
-        ...prev,
-        databases: {
-          ...prev.databases,
-          [databaseId]: { ...db, activeViewId: viewId },
-        },
-      };
-    });
-  }, []);
+  const setActiveDatabaseView = useCallback(
+    (databaseId: string, viewId: string) => {
+      commitWorkspace((prev) => {
+        const db = prev.databases[databaseId];
+        if (!db) return prev;
+        return {
+          ...prev,
+          databases: {
+            ...prev.databases,
+            [databaseId]: { ...db, activeViewId: viewId },
+          },
+        };
+      });
+    },
+    [commitWorkspace]
+  );
 
-  const setThemeMode = useCallback((mode: ThemeMode) => {
-    setWorkspace((prev) => ({ ...prev, themeMode: mode }));
-  }, []);
+  const setThemeMode = useCallback(
+    (mode: ThemeMode) => {
+      commitWorkspace((prev) => ({ ...prev, themeMode: mode }));
+    },
+    [commitWorkspace]
+  );
 
   const toggleThemeQuick = useCallback(() => {
-    setWorkspace((prev) => {
-      const currentlyDark = prev.themeMode === 'dark' || (prev.themeMode === 'auto' && systemDark);
+    commitWorkspace((prev) => {
+      const currentlyDark =
+        prev.themeMode === 'dark' || (prev.themeMode === 'auto' && systemDarkRef.current);
       return { ...prev, themeMode: currentlyDark ? 'light' : 'dark' };
     });
-  }, [systemDark]);
+  }, [commitWorkspace]);
 
-  const importWorkspaceData = useCallback((data: WorkspaceData) => {
-    needsFullReplaceRef.current = true;
-    setWorkspace(data);
-    setSidePeekPageId(null);
-    setNavHistory([data.activePageId]);
-    setNavIndex(0);
-    showToast('Workspace restored from backup');
-  }, [showToast]);
+  const importWorkspaceData = useCallback(
+    async (data: WorkspaceData, assets?: Record<string, WorkspaceAssetBackupEntry>) => {
+      needsFullReplaceRef.current = true;
+      await restoreAssetsFromBackup(assets);
+      commitWorkspace(() => data);
+      setWorkspaceResetEpoch((e) => e + 1);
+      setSidePeekPageId(null);
+      setNav({ history: data.activePageId ? [data.activePageId] : [], index: 0 });
+      void pruneUnusedAssets(data);
+      showToast('Workspace restored from backup');
+    },
+    [commitWorkspace, showToast]
+  );
 
   const importMarkdownText = useCallback(
     (filename: string, rawText: string): string => {
@@ -1052,49 +1744,90 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const draft = importMarkdownToPageDraft(rawText, fallbackTitle);
       const pageId = makeId('page');
       const now = Date.now();
-      setWorkspace((prev) => ({
-        ...prev,
-        pages: {
-          ...prev.pages,
-          [pageId]: {
-            id: pageId,
-            parentId: null,
-            databaseId: null,
-            kind: 'page',
-            title: draft.title,
-            icon: draft.icon,
-            cover: null,
-            favorite: draft.favorite,
-            locked: draft.locked,
-            fontStyle: 'default',
-            smallText: false,
-            fullWidth: false,
-            pageProperties: [],
-            dbValues: {},
-            content: draft.content,
-            trashedAt: null,
-            createdAt: now,
-            updatedAt: now,
-            order: Object.keys(prev.pages).length,
+      commitWorkspace((prev) => {
+        // Resolve [[Title]] wikilinks without pageId against active pages
+        const titleLookup = new Map<string, PageRecord>();
+        for (const p of Object.values(prev.pages)) {
+          if (p.trashedAt === null && p.title) {
+            titleLookup.set(p.title.trim().toLowerCase(), p);
+          }
+        }
+        const resolveWikilinks = (node: RichDocNode): RichDocNode => {
+          if (
+            node.type === 'wikilink' &&
+            !node.attrs?.pageId &&
+            typeof node.attrs?.title === 'string'
+          ) {
+            const matched = titleLookup.get(node.attrs.title.trim().toLowerCase());
+            if (matched) {
+              return {
+                ...node,
+                attrs: {
+                  ...node.attrs,
+                  pageId: matched.id,
+                  icon: matched.icon || node.attrs.icon || '📄',
+                },
+              };
+            }
+          }
+          if (node.content) {
+            return { ...node, content: node.content.map(resolveWikilinks) };
+          }
+          return node;
+        };
+
+        return {
+          ...prev,
+          pages: {
+            ...prev.pages,
+            [pageId]: {
+              id: pageId,
+              parentId: null,
+              databaseId: null,
+              kind: 'page',
+              title: draft.title,
+              icon: draft.icon,
+              cover: draft.cover ?? null,
+              favorite: draft.favorite,
+              locked: draft.locked,
+              fontStyle: draft.fontStyle ?? 'default',
+              smallText: draft.smallText ?? false,
+              fullWidth: draft.fullWidth ?? false,
+              pageProperties: draft.pageProperties ?? [],
+              dbValues: {},
+              content: resolveWikilinks(draft.content),
+              trashedAt: null,
+              createdAt: now,
+              updatedAt: now,
+              order: Object.keys(prev.pages).length,
+            },
           },
-        },
-        activePageId: pageId,
-      }));
+          activePageId: pageId,
+        };
+      }, true);
+      pushNavHistory(pageId);
       showToast(`Imported "${draft.title}"`);
       return pageId;
     },
-    [showToast]
+    [commitWorkspace, pushNavHistory, showToast]
   );
 
   const resetDemoWorkspace = useCallback(() => {
     needsFullReplaceRef.current = true;
     const fresh = createSeedWorkspace();
-    setWorkspace(fresh);
+    commitWorkspace(() => fresh);
+    setWorkspaceResetEpoch((e) => e + 1);
     setSidePeekPageId(null);
-    setNavHistory([fresh.activePageId]);
-    setNavIndex(0);
+    setNav({ history: [fresh.activePageId], index: 0 });
+    void pruneUnusedAssets(fresh);
     showToast('Workspace reset to starter pages');
-  }, [showToast]);
+  }, [commitWorkspace, showToast]);
+
+  const buildQtMirrorSnapshotJson = async (ws: WorkspaceData): Promise<string> => {
+    const assets = await collectReferencedAssetBackups(ws);
+    const payload = Object.keys(assets).length > 0 ? { ...ws, assets } : ws;
+    return JSON.stringify(payload, null, 2);
+  };
 
   const connectLocalFolder = useCallback(async () => {
     if (isQtDesktopEnvironment()) {
@@ -1104,11 +1837,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const folderLabel = folderPath.split('/').filter(Boolean).pop() || folderPath;
       setLocalSyncFolderName(folderLabel);
       const filesMap = buildMarkdownMirrorMap(latestWorkspaceRef.current);
-      const ok = await qtMirrorMarkdownFiles(
-        folderPath,
-        filesMap,
-        JSON.stringify(latestWorkspaceRef.current, null, 2)
-      );
+      const snapshotJson = await buildQtMirrorSnapshotJson(latestWorkspaceRef.current);
+      const ok = await qtMirrorMarkdownFiles(folderPath, filesMap, snapshotJson);
       if (!ok) {
         throw new Error('Failed to write Markdown files to the selected local folder.');
       }
@@ -1119,6 +1849,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const handle = await pickLocalSyncDirectory();
     dirHandleRef.current = handle;
+    void savePersistedSyncDirHandle(handle);
     setLocalSyncFolderName(handle.name);
     const { pagesWritten } = await syncWorkspaceToDirectory(handle, latestWorkspaceRef.current);
     setLastSyncedAt(Date.now());
@@ -1134,11 +1865,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const folderPath = nativeSyncPathRef.current;
       const folderLabel = folderPath.split('/').filter(Boolean).pop() || folderPath;
       const filesMap = buildMarkdownMirrorMap(latestWorkspaceRef.current);
-      const ok = await qtMirrorMarkdownFiles(
-        folderPath,
-        filesMap,
-        JSON.stringify(latestWorkspaceRef.current, null, 2)
-      );
+      const snapshotJson = await buildQtMirrorSnapshotJson(latestWorkspaceRef.current);
+      const ok = await qtMirrorMarkdownFiles(folderPath, filesMap, snapshotJson);
       if (!ok) {
         throw new Error('Failed to write Markdown files to the selected local folder.');
       }
@@ -1159,29 +1887,51 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     showToast(`Synced ${pagesWritten} pages to "${dirHandleRef.current.name}"`);
   }, [connectLocalFolder, showToast]);
 
-  const value = useMemo<WorkspaceContextValue>(
+  const getAllActivePages = useCallback(() => {
+    return Object.values(latestWorkspaceRef.current.pages).filter((p) => p.trashedAt === null);
+  }, []);
+
+  const canGoBack = useMemo(() => {
+    for (let i = nav.index - 1; i >= 0; i--) {
+      const id = nav.history[i];
+      if (id && workspace.pages[id]?.trashedAt === null) return true;
+    }
+    return false;
+  }, [nav, workspace.pages]);
+
+  const canGoForward = useMemo(() => {
+    for (let i = nav.index + 1; i < nav.history.length; i++) {
+      const id = nav.history[i];
+      if (id && workspace.pages[id]?.trashedAt === null) return true;
+    }
+    return false;
+  }, [nav, workspace.pages]);
+
+  const actionsValue = useMemo<WorkspaceActionsValue>(
     () => ({
-      workspace,
-      isHydrating,
-      activePage,
-      sidePeekPageId,
       setSidePeekPageId,
-      canGoBack: navIndex > 0,
-      canGoForward: navIndex < navHistory.length - 1,
       goBack,
       goForward,
       selectPage,
       movePage,
+      movePageStep,
+      renameWorkspace,
       createPage,
       createInlineDatabase,
       updatePage,
       duplicatePage,
       trashPage,
+      trashPages,
       restorePage,
       deletePagePermanently,
       emptyTrash,
+      undoWorkspace,
+      redoWorkspace,
+      updateDatabaseSchema,
       addDatabaseRow,
+      reorderDatabaseRow,
       updateDatabaseRowValue,
+      updateDatabaseRowValues,
       addDatabaseColumn,
       updateDatabaseColumn,
       deleteDatabaseColumn,
@@ -1191,40 +1941,39 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setActiveDatabaseView,
       setThemeMode,
       toggleThemeQuick,
-      resolvedDark,
       importWorkspaceData,
       importMarkdownText,
       resetDemoWorkspace,
-      localSyncSupported: isLocalFolderSyncSupported(),
-      localSyncFolderName,
-      lastSyncedAt,
-      nativePlatformInfo,
       connectLocalFolder,
       syncLocalFolderNow,
-      toastMessage,
+      flushPersistenceNow,
+      registerFlushHook,
+      getAllActivePages,
       showToast,
     }),
     [
-      workspace,
-      isHydrating,
-      activePage,
-      sidePeekPageId,
-      navIndex,
-      navHistory.length,
       goBack,
       goForward,
       selectPage,
       movePage,
+      movePageStep,
+      renameWorkspace,
       createPage,
       createInlineDatabase,
       updatePage,
       duplicatePage,
       trashPage,
+      trashPages,
       restorePage,
       deletePagePermanently,
       emptyTrash,
+      undoWorkspace,
+      redoWorkspace,
+      updateDatabaseSchema,
       addDatabaseRow,
+      reorderDatabaseRow,
       updateDatabaseRowValue,
+      updateDatabaseRowValues,
       addDatabaseColumn,
       updateDatabaseColumn,
       deleteDatabaseColumn,
@@ -1234,21 +1983,60 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setActiveDatabaseView,
       setThemeMode,
       toggleThemeQuick,
-      resolvedDark,
       importWorkspaceData,
       importMarkdownText,
       resetDemoWorkspace,
-      localSyncFolderName,
-      lastSyncedAt,
-      nativePlatformInfo,
       connectLocalFolder,
       syncLocalFolderNow,
-      toastMessage,
+      flushPersistenceNow,
+      registerFlushHook,
+      getAllActivePages,
       showToast,
     ]
   );
 
-  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
+  const value = useMemo<WorkspaceContextValue>(
+    () => ({
+      ...actionsValue,
+      workspace,
+      workspaceResetEpoch,
+      isHydrating,
+      activePage,
+      sidePeekPageId,
+      canGoBack,
+      canGoForward,
+      canUndoWorkspace: historyFlags.canUndo,
+      canRedoWorkspace: historyFlags.canRedo,
+      resolvedDark,
+      localSyncSupported: isLocalFolderSyncSupported(),
+      localSyncFolderName,
+      lastSyncedAt,
+      nativePlatformInfo,
+    }),
+    [
+      actionsValue,
+      workspace,
+      workspaceResetEpoch,
+      isHydrating,
+      activePage,
+      sidePeekPageId,
+      canGoBack,
+      canGoForward,
+      historyFlags,
+      resolvedDark,
+      localSyncFolderName,
+      lastSyncedAt,
+      nativePlatformInfo,
+    ]
+  );
+
+  return (
+    <WorkspaceToastContext.Provider value={toastNotification}>
+      <WorkspaceActionsContext.Provider value={actionsValue}>
+        <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>
+      </WorkspaceActionsContext.Provider>
+    </WorkspaceToastContext.Provider>
+  );
 };
 
 export function useWorkspace(): WorkspaceContextValue {
@@ -1257,4 +2045,16 @@ export function useWorkspace(): WorkspaceContextValue {
     throw new Error('useWorkspace must be used within WorkspaceProvider');
   }
   return ctx;
+}
+
+export function useWorkspaceActions(): WorkspaceActionsValue {
+  const ctx = useContext(WorkspaceActionsContext);
+  if (!ctx) {
+    throw new Error('useWorkspaceActions must be used within WorkspaceProvider');
+  }
+  return ctx;
+}
+
+export function useWorkspaceToast(): ToastNotification | null {
+  return useContext(WorkspaceToastContext);
 }

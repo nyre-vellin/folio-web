@@ -1,6 +1,12 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+@theme {
+  --font-sans: "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 /* ==========================================================================
    Folio — Exact 1:1 Notion Warm Neutral Palette & Linux/KDE Polish
    ========================================================================== */
@@ -18,6 +24,26 @@
   --scrollbar-thumb: #d3d1cb;
   --scrollbar-thumb-hover: #aeaca6;
   --notion-shadow: 0 0 0 1px rgba(15, 15, 15, 0.05), 0 3px 6px rgba(15, 15, 15, 0.1), 0 9px 24px rgba(15, 15, 15, 0.2);
+  --notion-text-default: #37352f;
+  --notion-text-gray: #787774;
+  --notion-text-brown: #9f6b53;
+  --notion-text-orange: #d9730d;
+  --notion-text-yellow: #cb912f;
+  --notion-text-green: #448361;
+  --notion-text-blue: #337ea9;
+  --notion-text-purple: #9065b0;
+  --notion-text-pink: #c14c8a;
+  --notion-text-red: #d44c47;
+  --notion-bg-default: transparent;
+  --notion-bg-gray: #f1f1ef;
+  --notion-bg-brown: #f4eeee;
+  --notion-bg-orange: #fbecdd;
+  --notion-bg-yellow: #fbf3db;
+  --notion-bg-green: #edf3ec;
+  --notion-bg-blue: #e7f3f8;
+  --notion-bg-purple: #f4f0f7;
+  --notion-bg-pink: #faf1f5;
+  --notion-bg-red: #fdebeb;
   color-scheme: light;
 }
 
@@ -29,13 +55,56 @@
   --border: rgba(255, 255, 255, 0.094);
   --border-strong: rgba(255, 255, 255, 0.22);
   --foreground: rgba(255, 255, 255, 0.81);
-  --muted-foreground: rgba(255, 255, 255, 0.44);
+  --muted-foreground: rgba(255, 255, 255, 0.56);
   --accent: #2383e2;
   --accent-hover: #3b93ec;
   --scrollbar-thumb: #474747;
   --scrollbar-thumb-hover: #5c5c5c;
   --notion-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 3px 6px rgba(0, 0, 0, 0.35), 0 9px 24px rgba(0, 0, 0, 0.5);
+  --notion-text-default: rgba(255, 255, 255, 0.81);
+  --notion-text-gray: #9b9a97;
+  --notion-text-brown: #ba856f;
+  --notion-text-orange: #c77d48;
+  --notion-text-yellow: #ca9849;
+  --notion-text-green: #529e72;
+  --notion-text-blue: #5e87c9;
+  --notion-text-purple: #9d68d3;
+  --notion-text-pink: #d15796;
+  --notion-text-red: #df5452;
+  --notion-bg-default: transparent;
+  --notion-bg-gray: #2f2f2f;
+  --notion-bg-brown: #3a2a23;
+  --notion-bg-orange: #47301e;
+  --notion-bg-yellow: #4a3e24;
+  --notion-bg-green: #24372b;
+  --notion-bg-blue: #1f3346;
+  --notion-bg-purple: #362745;
+  --notion-bg-pink: #442636;
+  --notion-bg-red: #482828;
   color-scheme: dark;
+}
+
+/* Native <dialog> top-layer modal containment */
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  border: none;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100dvh - 2rem);
+  overflow: visible;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(15, 15, 15, 0.38);
+}
+
+.dark dialog::backdrop {
+  background: rgba(0, 0, 0, 0.62);
 }
 
 * {
@@ -74,6 +143,22 @@ body,
 /* Whisper-Light Multi-Layer Notion Popover & Modal Shadow */
 .notion-popover {
   box-shadow: var(--notion-shadow);
+}
+
+button:focus-visible,
+[role="button"]:focus-visible,
+[role="separator"]:focus-visible,
+a:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .notion-hover-reveal {
+    opacity: 1 !important;
+    pointer-events: auto !important;
+  }
 }
 
 /* Tamed Linux / KDE Plasma Scrollbars */
@@ -122,6 +207,7 @@ body,
   letter-spacing: -0.02em;
   margin-top: 1.4rem;
   margin-bottom: 4px;
+  scroll-margin-top: 24px;
 }
 
 .notion-prosemirror h2 {
@@ -131,6 +217,7 @@ body,
   letter-spacing: -0.015em;
   margin-top: 1.15rem;
   margin-bottom: 3px;
+  scroll-margin-top: 24px;
 }
 
 .notion-prosemirror h3 {
@@ -140,6 +227,7 @@ body,
   letter-spacing: -0.01em;
   margin-top: 0.9rem;
   margin-bottom: 2px;
+  scroll-margin-top: 24px;
 }
 
 .notion-prosemirror strong {
@@ -160,11 +248,30 @@ body,
   color: #ff7369;
 }
 
-.notion-prosemirror pre code {
+.notion-prosemirror pre code,
+.notion-prosemirror .node-codeBlock pre {
   background-color: transparent;
   color: inherit;
   padding: 0;
   font-size: inherit;
+}
+
+.notion-prosemirror figure img {
+  margin: 0;
+}
+
+.notion-callout-content > :first-child,
+.notion-toggle-body > :first-child,
+.notion-prosemirror div[data-type="column"] > :first-child {
+  margin-top: 0;
+}
+
+@media (max-width: 640px) {
+  .notion-prosemirror div[data-type="columnList"],
+  .notion-prosemirror .node-columnList [data-node-view-content-react] {
+    grid-template-columns: minmax(0, 1fr) !important;
+    gap: 12px;
+  }
 }
 
 /* Blockquote */
@@ -263,9 +370,10 @@ body,
 }
 
 /* Multi-Column Block Layout */
-.notion-prosemirror div[data-type="columnList"] {
+.notion-prosemirror div[data-type="columnList"],
+.notion-prosemirror .node-columnList [data-node-view-content-react] {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: var(--notion-col-template, repeat(auto-fit, minmax(180px, 1fr)));
   gap: 24px;
   margin: 8px 0;
   align-items: start;
@@ -295,6 +403,68 @@ body,
   background-color: rgba(255, 212, 0, 0.22);
 }
 
+/* Block-level Notion Background Colors (theme-adaptive) */
+.notion-prosemirror [data-block-color] {
+  border-radius: 4px;
+}
+.notion-prosemirror p[data-block-color],
+.notion-prosemirror h1[data-block-color],
+.notion-prosemirror h2[data-block-color],
+.notion-prosemirror h3[data-block-color] {
+  padding: 2px 6px;
+}
+.notion-prosemirror blockquote[data-block-color] {
+  padding: 2px 6px 2px 14px;
+}
+.notion-prosemirror ul[data-block-color]:not([data-type="taskList"]),
+.notion-prosemirror ol[data-block-color] {
+  padding-top: 2px;
+  padding-bottom: 2px;
+  padding-right: 6px;
+}
+.notion-prosemirror ul[data-type="taskList"][data-block-color] {
+  padding: 2px 6px;
+}
+.notion-prosemirror [data-block-color="gray"] {
+  background-color: var(--notion-bg-gray);
+}
+.notion-prosemirror [data-block-color="brown"] {
+  background-color: var(--notion-bg-brown);
+}
+.notion-prosemirror [data-block-color="orange"] {
+  background-color: var(--notion-bg-orange);
+}
+.notion-prosemirror [data-block-color="yellow"] {
+  background-color: var(--notion-bg-yellow);
+}
+.notion-prosemirror [data-block-color="green"] {
+  background-color: var(--notion-bg-green);
+}
+.notion-prosemirror [data-block-color="blue"] {
+  background-color: var(--notion-bg-blue);
+}
+.notion-prosemirror [data-block-color="purple"] {
+  background-color: var(--notion-bg-purple);
+}
+.notion-prosemirror [data-block-color="pink"] {
+  background-color: var(--notion-bg-pink);
+}
+.notion-prosemirror [data-block-color="red"] {
+  background-color: var(--notion-bg-red);
+}
+
+/* Links inside editor */
+.notion-prosemirror a.notion-link {
+  color: var(--muted-foreground);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.notion-prosemirror a.notion-link:hover {
+  color: var(--foreground);
+}
+
 /* Images */
 .notion-prosemirror img {
   max-width: 100%;
@@ -314,6 +484,58 @@ body,
   pointer-events: none;
   color: var(--muted-foreground);
   opacity: 0.5;
+}
+
+/* Code block syntax tokens */
+.notion-tok-comment {
+  color: #9b9a97;
+  font-style: italic;
+}
+.notion-tok-string {
+  color: #448361;
+}
+.notion-tok-keyword {
+  color: #d9730d;
+  font-weight: 500;
+}
+.notion-tok-number {
+  color: #337ea9;
+}
+.notion-tok-type {
+  color: #9065b0;
+}
+.dark .notion-tok-comment {
+  color: #7f7f7f;
+}
+.dark .notion-tok-string {
+  color: #6bb58b;
+}
+.dark .notion-tok-keyword {
+  color: #ff9c57;
+}
+.dark .notion-tok-number {
+  color: #6ab5e8;
+}
+.dark .notion-tok-type {
+  color: #c295e0;
+}
+
+/* In-page Find highlights */
+.notion-find-match {
+  background-color: rgba(255, 212, 0, 0.35);
+  border-radius: 2px;
+}
+.notion-find-match-active {
+  background-color: #f59e0b;
+  color: #ffffff;
+  border-radius: 2px;
+}
+.dark .notion-find-match {
+  background-color: rgba(255, 212, 0, 0.25);
+}
+.dark .notion-find-match-active {
+  background-color: #d97706;
+  color: #ffffff;
 }
 
 /* Print Styles */

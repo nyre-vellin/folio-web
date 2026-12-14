@@ -37,4 +37,5 @@ private:
     QWebEngineView* m_webView = nullptr;
     QWebChannel* m_webChannel = nullptr;
     FolioNativeBridge* m_nativeBridge = nullptr;
+    bool m_allowCloseAfterFlush = false;
 };

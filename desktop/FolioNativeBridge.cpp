@@ -1,16 +1,22 @@
 #include "FolioNativeBridge.h"
 
+#include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QGuiApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPalette>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QStyleHints>
 #include <QSysInfo>
 #include <QUuid>
 #include <QWidget>
@@ -19,6 +25,23 @@ namespace {
 
 constexpr const char* kSyncFolderKey = "native/syncFolderPath";
 constexpr const char* kWorkspaceFileName = "workspace.json";
+constexpr const char* kSyncManifestFileName = ".folio-sync-manifest.json";
+
+bool detectNativeSystemDarkMode()
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (const auto* hints = QGuiApplication::styleHints()) {
+        if (hints->colorScheme() == Qt::ColorScheme::Dark) {
+            return true;
+        }
+        if (hints->colorScheme() == Qt::ColorScheme::Light) {
+            return false;
+        }
+    }
+#endif
+    const QColor windowBg = QApplication::palette().color(QPalette::Window);
+    return windowBg.lightness() < 128;
+}
 
 } // namespace
 
@@ -110,6 +133,7 @@ QString FolioNativeBridge::getPlatformInfo() const
     obj.insert(QStringLiteral("desktop"), qEnvironmentVariable("XDG_CURRENT_DESKTOP", QStringLiteral("Linux")));
     obj.insert(QStringLiteral("workspaceDir"), ensureWorkspaceDir());
     obj.insert(QStringLiteral("syncFolder"), getSavedSyncFolder());
+    obj.insert(QStringLiteral("systemDark"), detectNativeSystemDarkMode());
     return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
 }
 
@@ -180,6 +204,23 @@ QString FolioNativeBridge::loadAssetDataUrl(const QString& assetId) const
     return QStringLiteral("data:") + mime + QStringLiteral(";base64,") + QString::fromLatin1(b64);
 }
 
+bool FolioNativeBridge::deleteAsset(const QString& assetId)
+{
+    const QString safeId = sanitizeAssetId(assetId);
+    const QDir assetsDir(ensureAssetsDir());
+    const QStringList matches = assetsDir.entryList(
+        QStringList{safeId + QStringLiteral(".*")},
+        QDir::Files
+    );
+    bool removedAny = false;
+    for (const QString& match : matches) {
+        if (QFile::remove(assetsDir.filePath(match))) {
+            removedAny = true;
+        }
+    }
+    return removedAny;
+}
+
 QString FolioNativeBridge::chooseSyncFolder()
 {
     const QString startDir = getSavedSyncFolder().isEmpty()
@@ -230,20 +271,58 @@ bool FolioNativeBridge::mirrorMarkdownFiles(
         return false;
     }
 
+    QStringList previousFiles;
+    const QString manifestPath = rootDir.filePath(QString::fromLatin1(kSyncManifestFileName));
+    QFile manifestIn(manifestPath);
+    if (manifestIn.exists() && manifestIn.open(QIODevice::ReadOnly)) {
+        const QJsonDocument prevDoc = QJsonDocument::fromJson(manifestIn.readAll());
+        if (prevDoc.isObject()) {
+            const QJsonArray arr = prevDoc.object().value(QStringLiteral("files")).toArray();
+            for (const QJsonValue& v : arr) {
+                if (v.isString()) {
+                    previousFiles.append(v.toString());
+                }
+            }
+        }
+    }
+
     bool allOk = true;
+    if (!workspaceSnapshotJson.isEmpty()) {
+        const QString snapPath = rootDir.filePath(QStringLiteral(".folio-workspace.json"));
+        if (!writeFileAtomically(snapPath, workspaceSnapshotJson.toUtf8())) {
+            allOk = false;
+        }
+    }
+
+    QSet<QString> nextFiles;
+    QJsonArray nextManifestArray;
     const QJsonObject filesObj = doc.object();
     for (auto it = filesObj.constBegin(); it != filesObj.constEnd(); ++it) {
         const QString safeName = sanitizeRelativeFilename(it.key());
         const QString targetPath = rootDir.filePath(safeName);
         if (!writeFileAtomically(targetPath, it.value().toString().toUtf8())) {
             allOk = false;
+        } else {
+            nextFiles.insert(safeName);
+            nextManifestArray.append(safeName);
         }
     }
 
-    if (!workspaceSnapshotJson.isEmpty()) {
-        const QString snapPath = rootDir.filePath(QStringLiteral(".folio-workspace.json"));
-        if (!writeFileAtomically(snapPath, workspaceSnapshotJson.toUtf8())) {
-            allOk = false;
+    QJsonObject nextManifestObj;
+    nextManifestObj.insert(QStringLiteral("files"), nextManifestArray);
+    if (!writeFileAtomically(manifestPath, QJsonDocument(nextManifestObj).toJson(QJsonDocument::Indented))) {
+        allOk = false;
+    }
+
+    if (allOk) {
+        for (const QString& oldName : previousFiles) {
+            const QString safeOld = sanitizeRelativeFilename(oldName);
+            if (!nextFiles.contains(safeOld)
+                && safeOld != QLatin1String(".folio-workspace.json")
+                && safeOld != QLatin1String(kSyncManifestFileName)
+                && safeOld.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+                QFile::remove(rootDir.filePath(safeOld));
+            }
         }
     }
 

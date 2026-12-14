@@ -1,19 +1,24 @@
-import React, { useMemo, useState } from 'react';
+import React, { memo, useEffect, useMemo, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
   Lock,
   Menu,
   MoreHorizontal,
+  Search,
   Star,
 } from 'lucide-react';
 import { getBreadcrumbChain } from '../../core/workspaceGraph';
 import { useWorkspace } from '../../store/WorkspaceContext';
+import { PageIcon } from '../common/EmojiPicker';
 import { PageOptionsPopover } from './PageOptionsPopover';
 
 interface TopBarProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
+  onPeekSidebar?: () => void;
+  onPeekSidebarLeave?: () => void;
+  onOpenFind?: () => void;
 }
 
 function formatEditedShort(ts: number): string {
@@ -30,7 +35,13 @@ function formatEditedShort(ts: number): string {
   return `Edited ${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
 }
 
-export const TopBar: React.FC<TopBarProps> = ({ sidebarOpen, onToggleSidebar }) => {
+export const TopBar: React.FC<TopBarProps> = memo(({
+  sidebarOpen,
+  onToggleSidebar,
+  onPeekSidebar,
+  onPeekSidebarLeave,
+  onOpenFind,
+}) => {
   const {
     workspace,
     activePage,
@@ -45,19 +56,33 @@ export const TopBar: React.FC<TopBarProps> = ({ sidebarOpen, onToggleSidebar }) 
 
   const [menuOpen, setMenuOpen] = useState(false);
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [menuOpen]);
+
   const breadcrumbs = useMemo(
     () => (activePage ? getBreadcrumbChain(workspace.pages, activePage.id) : []),
     [workspace.pages, activePage]
   );
 
   return (
-    <header className="relative flex h-[45px] shrink-0 items-center justify-between gap-4 border-b border-[var(--border)]/70 bg-[var(--background)] px-3 select-none">
+    <header className="relative z-30 flex h-[45px] shrink-0 items-center justify-between gap-4 border-b border-[var(--border)]/60 bg-[var(--background)]/92 px-3 backdrop-blur-sm select-none">
       {/* Left Zone: Sidebar toggle + History + Breadcrumbs */}
       <div className="flex min-w-0 items-center gap-1">
         {!sidebarOpen && (
           <button
             type="button"
             aria-label="Open sidebar"
+            onMouseEnter={() => onPeekSidebar?.()}
+            onMouseLeave={() => onPeekSidebarLeave?.()}
             onClick={onToggleSidebar}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
           >
@@ -106,7 +131,9 @@ export const TopBar: React.FC<TopBarProps> = ({ sidebarOpen, onToggleSidebar }) 
                       : 'text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]'
                   }`}
                 >
-                  {crumb.icon && <span className="text-xs leading-none">{crumb.icon}</span>}
+                  {crumb.icon && (
+                    <PageIcon icon={crumb.icon} className="text-xs leading-none h-3.5 w-3.5" />
+                  )}
                   <span className="truncate">{crumb.title || 'Untitled'}</span>
                 </button>
               </React.Fragment>
@@ -135,6 +162,18 @@ export const TopBar: React.FC<TopBarProps> = ({ sidebarOpen, onToggleSidebar }) 
           <span className="hidden md:inline px-1.5 text-[12px] tabular-nums text-[var(--muted-foreground)] whitespace-nowrap shrink-0">
             {formatEditedShort(activePage.updatedAt)}
           </span>
+
+          {activePage.kind === 'page' && onOpenFind && (
+            <button
+              type="button"
+              aria-label="Find in page"
+              title="Find in page (Ctrl+F)"
+              onClick={onOpenFind}
+              className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+            >
+              <Search className="h-3.5 w-3.5" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -170,4 +209,6 @@ export const TopBar: React.FC<TopBarProps> = ({ sidebarOpen, onToggleSidebar }) 
       )}
     </header>
   );
-};
+});
+
+TopBar.displayName = 'TopBar';

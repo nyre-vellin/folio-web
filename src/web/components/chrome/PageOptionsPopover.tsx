@@ -45,11 +45,11 @@ export const PageOptionsPopover: React.FC<PageOptionsPopoverProps> = ({ page, on
     minute: '2-digit',
   });
 
-  const handleExportMd = () => {
+  const handleExportMd = async () => {
     const md = exportPageToMarkdown(page);
     const safeName = (page.title || 'Untitled').replace(/[<>:"/\\|?*]/g, '').trim() || 'Untitled';
-    triggerFileDownload(`${safeName}.md`, md, 'text/markdown;charset=utf-8');
-    showToast(`Exported "${safeName}.md"`);
+    const ok = await triggerFileDownload(`${safeName}.md`, md, 'text/markdown;charset=utf-8');
+    if (ok) showToast(`Exported "${safeName}.md"`);
     onClose();
   };
 
@@ -59,57 +59,63 @@ export const PageOptionsPopover: React.FC<PageOptionsPopoverProps> = ({ page, on
       aria-label="Page options"
       className="absolute right-3 top-11 z-50 w-[264px] rounded-xl border border-[var(--border)] bg-[var(--popover-bg)] p-2.5 notion-popover text-[13px]"
     >
-      {/* Font Style 3-card picker */}
-      <div className="mb-1.5 px-1 text-[11px] font-medium text-[var(--muted-foreground)]">
-        Style
-      </div>
-      <div className="mb-2.5 grid grid-cols-3 gap-1.5">
-        {(
-          [
-            { id: 'default', label: 'Default', fontClass: 'font-sans-notion' },
-            { id: 'serif', label: 'Serif', fontClass: 'font-serif-notion' },
-            { id: 'mono', label: 'Mono', fontClass: 'font-mono-notion' },
-          ] as Array<{ id: PageFontStyle; label: string; fontClass: string }>
-        ).map((item) => {
-          const active = page.fontStyle === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => updatePage(page.id, { fontStyle: item.id })}
-              className={`flex flex-col items-center rounded-md border py-2 transition-colors ${
-                active
-                  ? 'border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]'
-                  : 'border-transparent hover:bg-[var(--surface-hover)] text-[var(--foreground)]'
-              }`}
-            >
-              <span className={`text-[20px] leading-tight font-semibold ${item.fontClass}`}>Ag</span>
-              <span className="mt-0.5 text-[11px]">{item.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="my-2 border-t border-[var(--border)]" />
+      {page.kind !== 'database' && (
+        <>
+          <div className="mb-1.5 px-1 text-[11px] font-medium text-[var(--muted-foreground)]">
+            Style
+          </div>
+          <div className="mb-2.5 grid grid-cols-3 gap-1.5">
+            {(
+              [
+                { id: 'default', label: 'Default', fontClass: 'font-sans-notion' },
+                { id: 'serif', label: 'Serif', fontClass: 'font-serif-notion' },
+                { id: 'mono', label: 'Mono', fontClass: 'font-mono-notion' },
+              ] as Array<{ id: PageFontStyle; label: string; fontClass: string }>
+            ).map((item) => {
+              const active = page.fontStyle === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => updatePage(page.id, { fontStyle: item.id })}
+                  className={`flex flex-col items-center rounded-md border py-2 transition-colors ${
+                    active
+                      ? 'border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--accent)]'
+                      : 'border-transparent hover:bg-[var(--surface-hover)] text-[var(--foreground)]'
+                  }`}
+                >
+                  <span className={`text-[20px] leading-tight font-semibold ${item.fontClass}`}>Ag</span>
+                  <span className="mt-0.5 text-[11px]">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="my-2 border-t border-[var(--border)]" />
+        </>
+      )}
 
       {/* Page Switches */}
       <div className="space-y-1">
-        <div className="flex items-center justify-between rounded-md px-1.5 py-1.5 hover:bg-[var(--surface-hover)]/60">
-          <span className="text-[var(--foreground)]">Small text</span>
-          <ToggleSwitch
-            label="Small text"
-            checked={page.smallText}
-            onChange={(val) => updatePage(page.id, { smallText: val })}
-          />
-        </div>
-        <div className="flex items-center justify-between rounded-md px-1.5 py-1.5 hover:bg-[var(--surface-hover)]/60">
-          <span className="text-[var(--foreground)]">Full width</span>
-          <ToggleSwitch
-            label="Full width"
-            checked={page.fullWidth}
-            onChange={(val) => updatePage(page.id, { fullWidth: val })}
-          />
-        </div>
+        {page.kind !== 'database' && (
+          <>
+            <div className="flex items-center justify-between rounded-md px-1.5 py-1.5 hover:bg-[var(--surface-hover)]/60">
+              <span className="text-[var(--foreground)]">Small text</span>
+              <ToggleSwitch
+                label="Small text"
+                checked={page.smallText}
+                onChange={(val) => updatePage(page.id, { smallText: val })}
+              />
+            </div>
+            <div className="flex items-center justify-between rounded-md px-1.5 py-1.5 hover:bg-[var(--surface-hover)]/60">
+              <span className="text-[var(--foreground)]">Full width</span>
+              <ToggleSwitch
+                label="Full width"
+                checked={page.fullWidth}
+                onChange={(val) => updatePage(page.id, { fullWidth: val })}
+              />
+            </div>
+          </>
+        )}
         <div className="flex items-center justify-between rounded-md px-1.5 py-1.5 hover:bg-[var(--surface-hover)]/60">
           <div className="flex items-center gap-1.5 text-[var(--foreground)]">
             <Lock className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
@@ -171,14 +177,16 @@ export const PageOptionsPopover: React.FC<PageOptionsPopoverProps> = ({ page, on
           <Copy className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
           <span>Duplicate</span>
         </button>
-        <button
-          type="button"
-          onClick={handleExportMd}
-          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--foreground)] hover:bg-[var(--surface-hover)]"
-        >
-          <Download className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
-          <span>Export Markdown</span>
-        </button>
+        {page.kind !== 'database' && (
+          <button
+            type="button"
+            onClick={handleExportMd}
+            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--foreground)] hover:bg-[var(--surface-hover)]"
+          >
+            <Download className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
+            <span>Export Markdown</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={() => {
@@ -194,9 +202,11 @@ export const PageOptionsPopover: React.FC<PageOptionsPopoverProps> = ({ page, on
 
       {/* Quiet Footer Stats */}
       <div className="mt-2 border-t border-[var(--border)] px-1.5 pt-2 text-[11.5px] leading-relaxed text-[var(--muted-foreground)]">
-        <div className="tabular-nums">
-          {wordCount} {wordCount === 1 ? 'word' : 'words'} · {readMins} min read
-        </div>
+        {page.kind !== 'database' && (
+          <div className="tabular-nums">
+            {wordCount} {wordCount === 1 ? 'word' : 'words'} · {readMins} min read
+          </div>
+        )}
         <div className="tabular-nums">Last edited {editedTime}</div>
       </div>
     </div>

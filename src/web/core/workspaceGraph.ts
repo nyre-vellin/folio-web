@@ -140,6 +140,7 @@ export function searchWorkspace(
       });
   }
 
+  const tokens = q.split(/\s+/).filter(Boolean);
   const hits: SearchHit[] = [];
 
   for (const page of active) {
@@ -148,44 +149,72 @@ export function searchWorkspace(
     const bodyLower = plainBody.toLowerCase();
     const propText = [
       ...page.pageProperties.map((pr) => `${pr.name} ${String(pr.value ?? '')}`),
-      ...Object.values(page.dbValues).map((v) => String(v ?? '')),
+      ...Object.entries(page.dbValues)
+        .filter(([k]) => !k.startsWith('_'))
+        .map(([, v]) => String(v ?? '')),
     ]
       .join(' ')
       .toLowerCase();
 
+    const crumbs = getBreadcrumbChain(pages, page.id);
+    const breadcrumb = crumbs
+      .slice(0, -1)
+      .map((c) => c.title || 'Untitled')
+      .join(' / ');
+    const combined = `${titleLower} ${breadcrumb.toLowerCase()} ${bodyLower} ${propText}`;
+
+    if (!tokens.every((tok) => combined.includes(tok))) {
+      continue;
+    }
+
     let score = 0;
-    if (titleLower === q) score += 100;
-    else if (titleLower.startsWith(q)) score += 70;
-    else if (titleLower.includes(q)) score += 45;
+    if (titleLower === q) score += 120;
+    else if (titleLower.startsWith(q)) score += 80;
+    else if (titleLower.includes(q)) score += 50;
+    else if (tokens.every((tok) => titleLower.includes(tok))) score += 40;
 
     let snippet = plainBody.slice(0, 110);
-    const bodyIdx = bodyLower.indexOf(q);
-    if (bodyIdx !== -1) {
-      score += 25;
-      const start = Math.max(0, bodyIdx - 32);
-      const end = Math.min(plainBody.length, bodyIdx + q.length + 78);
-      snippet = (start > 0 ? '…' : '') + plainBody.slice(start, end) + (end < plainBody.length ? '…' : '');
+    const phraseIdx = bodyLower.indexOf(q);
+    const firstTokIdx = phraseIdx !== -1 ? phraseIdx : bodyLower.indexOf(tokens[0]);
+    if (firstTokIdx !== -1) {
+      score += phraseIdx !== -1 ? 30 : 20;
+      const matchLen = phraseIdx !== -1 ? q.length : tokens[0].length;
+      const start = Math.max(0, firstTokIdx - 32);
+      const end = Math.min(plainBody.length, firstTokIdx + matchLen + 78);
+      snippet =
+        (start > 0 ? '…' : '') +
+        plainBody.slice(start, end) +
+        (end < plainBody.length ? '…' : '');
     }
 
-    if (propText.includes(q)) {
+    if (propText.includes(q) || tokens.some((tok) => propText.includes(tok))) {
       score += 15;
+      if (firstTokIdx === -1 && propText.trim()) {
+        const cleanProps = [
+          ...page.pageProperties
+            .filter((pr) => pr.value !== null && pr.value !== '')
+            .map((pr) => `${pr.name}: ${String(pr.value)}`),
+          ...Object.entries(page.dbValues)
+            .filter(([k, v]) => !k.startsWith('_') && v !== null && v !== '')
+            .map(([, v]) => String(v)),
+        ].join(' · ');
+        if (cleanProps) snippet = cleanProps.slice(0, 110);
+      }
     }
+    if (firstTokIdx === -1 && breadcrumb.toLowerCase().includes(q) && !snippet) {
+      snippet = breadcrumb;
+    }
+    if (score === 0) score = 10;
 
-    if (score > 0) {
-      const crumbs = getBreadcrumbChain(pages, page.id);
-      hits.push({
-        pageId: page.id,
-        title: page.title || 'Untitled',
-        icon: page.icon || (page.kind === 'database' ? '🗂️' : '📄'),
-        kind: page.kind,
-        breadcrumb: crumbs
-          .slice(0, -1)
-          .map((c) => c.title || 'Untitled')
-          .join(' / '),
-        snippet,
-        score,
-      });
-    }
+    hits.push({
+      pageId: page.id,
+      title: page.title || 'Untitled',
+      icon: page.icon || (page.kind === 'database' ? '🗂️' : '📄'),
+      kind: page.kind,
+      breadcrumb,
+      snippet,
+      score,
+    });
   }
 
   return hits.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));

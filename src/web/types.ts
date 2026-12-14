@@ -22,7 +22,11 @@ export type PropertyType =
   | 'status'
   | 'checkbox'
   | 'date'
-  | 'url';
+  | 'url'
+  | 'email'
+  | 'phone'
+  | 'createdTime'
+  | 'lastEditedTime';
 
 export type PropertyValue = string | number | boolean | string[] | null;
 
@@ -77,7 +81,7 @@ export type ColumnAggregation =
   | 'max'
   | 'percentChecked';
 
-export type DatabaseViewType = 'table' | 'board' | 'gallery';
+export type DatabaseViewType = 'table' | 'board' | 'gallery' | 'list' | 'calendar';
 
 export interface DatabaseView {
   id: string;
@@ -86,9 +90,12 @@ export interface DatabaseView {
   filters: DatabaseFilter[];
   sorts: DatabaseSort[];
   groupByColumnId?: string;
+  dateColumnId?: string;
   visiblePropertyIds: string[];
   aggregations?: Record<string, ColumnAggregation>;
-  cardCover?: 'cover' | 'none';
+  cardCover?: 'cover' | 'content' | 'none';
+  hideEmptyGroups?: boolean;
+  wrapped?: boolean;
 }
 
 export interface DatabaseSchema {

@@ -12,8 +12,12 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { exportWorkspaceAsJsonFile, validateWorkspaceJsonImport } from '../../core/storage';
+import {
+  exportWorkspaceWithAssetsAsJsonFile,
+  parseWorkspaceBackupImport,
+} from '../../core/storage';
 import { useWorkspace } from '../../store/WorkspaceContext';
+import { ModalDialog } from '../common/ModalDialog';
 
 interface LocalSyncModalProps {
   open: boolean;
@@ -97,8 +101,8 @@ StartupWMClass=FolioWorkspace`;
     setErrorMsg(null);
     try {
       const text = await file.text();
-      const validated = validateWorkspaceJsonImport(text);
-      importWorkspaceData(validated);
+      const { workspace: validated, assets } = parseWorkspaceBackupImport(text);
+      await importWorkspaceData(validated, assets);
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to import JSON backup.');
@@ -122,17 +126,13 @@ StartupWMClass=FolioWorkspace`;
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 dark:bg-black/60"
-      onClick={onClose}
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      ariaLabel="Local sync and backup"
+      className="w-full max-w-[540px]"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Local sync and backup"
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[540px] max-h-[90vh] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--popover-bg)] notion-popover"
-      >
+      <div className="w-full max-h-[90vh] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--popover-bg)] notion-popover">
         <input
           ref={jsonInputRef}
           type="file"
@@ -281,9 +281,9 @@ StartupWMClass=FolioWorkspace`;
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <button
               type="button"
-              onClick={() => {
-                exportWorkspaceAsJsonFile(workspace);
-                showToast('Exported workspace JSON backup');
+              onClick={async () => {
+                const ok = await exportWorkspaceWithAssetsAsJsonFile(workspace);
+                if (ok) showToast('Exported workspace JSON backup');
               }}
               className="flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs font-medium text-[var(--foreground)] hover:bg-[var(--surface-hover)]"
             >
@@ -403,6 +403,6 @@ StartupWMClass=FolioWorkspace`;
           </div>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 };
